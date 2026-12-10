@@ -161,15 +161,19 @@ export async function getUsage(db, cfg) {
     expired: Date.now() >= cfg.expires, exhausted: used >= cfg.total };
 }
 
-// Display name for a node: plain country-flag base name only.
-// Traffic and expiry used to be appended, but that made subscription names
-// stale and noisy; the page status section still shows live quota.
-export function displayName(node) {
-  return node.name;
+// Display name for a node: country-flag base name plus live remaining traffic
+// and expiry date when usage is available (e.g. `美国🇺🇸-1 | 剩99.85G | 2027-12-31`).
+// The values are current when the subscription is fetched; clients cache the
+// subscription, so they lag until the next update. Without usage the plain
+// base name is returned.
+export function displayName(node, usage) {
+  if (!usage) return node.name;
+  const date = new Date(usage.expires).toISOString().slice(0, 10);
+  return `${node.name} | 剩${(usage.remaining / GIB).toFixed(2)}G | ${date}`;
 }
 
-export function withDisplayNames(nodes) {
-  return nodes.map(n => ({ ...n, name: displayName(n) }));
+export function withDisplayNames(nodes, usage) {
+  return nodes.map(n => ({ ...n, name: displayName(n, usage) }));
 }
 
 // Single-node subscription routes: n1..nN map to node indexes 0..N-1 (N = node count).
@@ -367,8 +371,8 @@ async function handleRequest(request, env, ctx) {
     'Profile-Update-Interval': '6', 'Profile-Title': 'base64:' + utf8Base64(cfg.country + ' | 剩' + (usage.remaining / GIB).toFixed(2) + 'G | ' + new Date(cfg.expires).toISOString().slice(0, 10)),
     'Profile-Web-Page-Url': url.origin + '/' + cfg.uuid
   };
-  // Node names are plain country-flag names; node host/port/tls unchanged.
-  const displayNodes = withDisplayNames(cfg.nodes);
+  // Display names carry live remaining traffic and expiry; node host/port/tls unchanged.
+  const displayNodes = withDisplayNames(cfg.nodes, usage);
   if (!kind) return renderPage(cfg, usage, url.origin, displayNodes);
   const single = parseSingleNode(kind, displayNodes.length);
   if (single >= 0) return response(utf8Base64(vlessURI(cfg, host, displayNodes[single])), 200, undefined, headers);
