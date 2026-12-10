@@ -1,5 +1,5 @@
 {
-  "name": "cf-worker-quota-improved",
+  "name": "cf-worker-quota",
   "private": true,
   "type": "module",
   "scripts": {

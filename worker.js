@@ -1,5 +1,13 @@
 // VLESS over WebSocket; derived from the user-provided GAMFC/43fad05 source.
-// Strict quota mode: persist authorized payload bytes BEFORE forwarding them.
+// Batched quota mode: each tunnel buffers forwarded payload bytes in memory
+// and flushes them to D1 every 1 MiB or 1 s (see UsageLedger), instead of one
+// D1 write per 64 KiB chunk. The flush still uses charge()'s atomic
+// conditional write, so the *recorded* usage can never exceed the cap. Two
+// honest trade-offs, also stated in the README billing section:
+//  - bytes are forwarded before they are flushed, so concurrent connections
+//    can forward up to ~1 MiB each past the cap before their next flush fails
+//    and the connection is closed;
+//  - up to 1 MiB / 1 s of usage is lost if the isolate is evicted before flush.
 // UUID and D1 are required. Run schema.sql once before deployment.
 // NOTE: cloudflare:sockets is imported lazily inside openSocket only, so plain
 // HTTP routes never depend on it. The fetch handler catches every error and
@@ -13,6 +21,11 @@
 const GIB = 1024 ** 3;
 const MAX_QUEUE = 2 * 1024 ** 2;
 const CHUNK = 64 * 1024;
+// Batched billing: flush buffered usage to D1 at this many bytes or after
+// this many ms, whichever comes first. 1 MiB / 1 s keeps D1 writes 16x below
+// the old per-chunk rate while bounding unflushed usage per connection.
+const FLUSH_BYTES = 1024 * 1024;
+const FLUSH_MS = 1000;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -48,7 +61,7 @@ function portNumber(value) {
   return p;
 }
 
-export function expiryMs(value = '2026-12-31') {
+export function expiryMs(value = '2027-12-31') {
   const s = String(value).trim();
   const dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(s);
   if (!dateOnly && !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(s)) throw new PublicError('EXPIRE_DATE requires a date or an ISO timestamp with timezone', 503);
@@ -140,6 +153,73 @@ export async function charge(db, cfg, bytes) {
     updated_at = excluded.updated_at WHERE traffic.used_bytes <= ? - excluded.used_bytes
     RETURNING used_bytes`).bind(cfg.uuid, bytes, Date.now(), cfg.total).first();
   if (!row) throw new PublicError('Quota exhausted', 403);
+}
+
+// Per-connection batched quota ledger. Usage is buffered in memory and flushed
+// to D1 at FLUSH_BYTES or FLUSH_MS, whichever comes first, instead of one D1
+// write per 64 KiB chunk. The D1 free tier allows 100k row writes/day, so
+// per-chunk writes cap a tunnel at ~6.4 GiB/day and one D1 round-trip per chunk
+// caps a single connection at ~1-3 MB/s; batching removes both ceilings.
+// The flush still goes through charge()'s atomic conditional write, so the
+// recorded usage never exceeds the cap. authorize() also refuses a chunk up
+// front when the locally known usage already leaves no room for it, so in the
+// common case the connection stops before the cap, not after it.
+// `used` is the D1 used_bytes value as last confirmed by a flush (callers pass
+// the usage read when the tunnel opened). `onFlushError` runs when a timer
+// flush fails, e.g. a D1 outage, so the connection can be closed.
+export class UsageLedger {
+  constructor(db, cfg, used = 0, options = {}) {
+    this.db = db;
+    this.cfg = cfg;
+    this.used = used;
+    this.pending = 0;
+    this.flushBytes = options.flushBytes ?? FLUSH_BYTES;
+    this.flushMs = options.flushMs ?? FLUSH_MS;
+    this.onFlushError = options.onFlushError || (() => {});
+    this.timer = null;
+    this.tail = Promise.resolve();
+  }
+  async authorize(n) {
+    if (Date.now() >= this.cfg.expires) throw new PublicError('Subscription expired', 403);
+    if (!Number.isSafeInteger(n) || n < 0) throw new Error('Invalid byte count');
+    if (!n) return;
+    if (this.used + this.pending + n > this.cfg.total) {
+      await this.flush();
+      if (this.used + n > this.cfg.total) throw new PublicError('Quota exhausted', 403);
+    }
+    this.pending += n;
+    if (this.pending >= this.flushBytes) await this.flush();
+    else this.armTimer();
+  }
+  armTimer() {
+    if (this.timer !== null || this.flushMs <= 0) return;
+    try {
+      this.timer = setTimeout(() => {
+        this.timer = null;
+        this.flush().catch(error => { try { this.onFlushError(error); } catch {} });
+      }, this.flushMs);
+    } catch {}
+  }
+  clearTimer() {
+    try { clearTimeout(this.timer); } catch {}
+    this.timer = null;
+  }
+  // Flush pending usage with the same atomic conditional write as charge().
+  // Flushes are serialized through `tail`: concurrent callers share one
+  // in-flight write, and a later caller finds pending already 0. A failed
+  // flush drops the pending bytes instead of retrying them, so they are never
+  // charged twice; the caller still throws, so the connection is closed.
+  flush() {
+    const p = this.tail.then(async () => {
+      if (!this.pending) return;
+      const n = this.pending;
+      this.pending = 0;
+      await charge(this.db, this.cfg, n);
+      this.used += n;
+    });
+    this.tail = p.catch(() => {});
+    return p;
+  }
 }
 
 const UUID_LOG_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
@@ -238,7 +318,7 @@ async function handleRequest(request, env, ctx) {
   if (ws) {
     if (usage.expired || usage.exhausted) return response(usage.expired ? 'Subscription expired' : 'Quota exhausted', 403);
     if (!ctx || typeof ctx.waitUntil !== 'function') throw new PublicError('Execution context unavailable', 503);
-    return openTunnel(request, cfg, db, ctx);
+    return openTunnel(request, cfg, db, ctx, usage.used);
   }
   if (kind === 'usage') return response(JSON.stringify(usage), 200, 'application/json; charset=utf-8');
   const host = url.hostname;
@@ -344,7 +424,7 @@ export function decodeEarlyData(value) {
   catch { throw new PublicError('Invalid early data'); }
 }
 
-function openTunnel(request, cfg, db, ctx) {
+function openTunnel(request, cfg, db, ctx, initialUsed = 0) {
   const early = decodeEarlyData(request.headers.get('sec-websocket-protocol'));
   const pair = new WebSocketPair();
   const client = pair[0], ws = pair[1];
@@ -356,10 +436,18 @@ function openTunnel(request, cfg, db, ctx) {
   let destination = null, socket = null, writer = null, sentHeader = false;
   let chain = Promise.resolve(), expiryTimer, idleTimer;
   const abort = new AbortController();
+  // Batched billing for this connection; a timer-flush failure (e.g. D1
+  // outage) closes the tunnel instead of letting traffic run unaccounted.
+  const ledger = new UsageLedger(db, cfg, initialUsed, { onFlushError: error => fail(error) });
   function stop(code = 1000, reason = 'Connection closed') {
     if (stopped) return;
     stopped = true;
     try { clearTimeout(expiryTimer); clearTimeout(idleTimer); } catch {}
+    // Flush whatever usage is still buffered so a clean close does not lose
+    // up to 1 MiB / 1 s of accounting. Failures are swallowed here: the
+    // connection is already stopping, and the timer flush is the path that
+    // surfaces a mid-connection D1 failure.
+    try { ledger.clearTimer(); keep(ledger.flush().catch(() => {})); } catch {}
     try { abort.abort(); } catch {}
     try {
       if (socket && typeof socket.close === 'function') void Promise.resolve(socket.close()).catch(() => {});
@@ -389,7 +477,7 @@ function openTunnel(request, cfg, db, ctx) {
   }
   async function authorize(n) {
     if (stopped) throw new PublicError('Connection closed');
-    await charge(db, cfg, n);
+    await ledger.authorize(n);
     if (stopped || Date.now() >= cfg.expires) throw new PublicError('Subscription expired or connection closed');
     touch();
   }
@@ -535,8 +623,20 @@ export function clashConfig(cfg, host, nodes) {
   return JSON.stringify({
     'mixed-port': 7890, 'allow-lan': false, mode: 'rule', 'log-level': 'info',
     'unified-delay': true, 'global-client-fingerprint': 'chrome',
+    // DNS mirrors the Sing-box config: China domains resolve locally
+    // (223.5.5.5), everything else falls back to resolvers reached through
+    // the proxy, so DNS does not leak to the local network.
+    dns: { enable: true, ipv6: false, 'use-hosts': true,
+      'default-nameserver': ['223.5.5.5', '119.29.29.29'],
+      nameserver: ['https://223.5.5.5/dns-query', 'https://1.1.1.1/dns-query'],
+      fallback: ['https://1.1.1.1/dns-query', 'https://dns.google/dns-query'],
+      'nameserver-policy': { 'geosite:cn': '223.5.5.5' },
+      'fallback-filter': { 'geoip-code': 'CN', ipcidr: ['240.0.0.0/4', '0.0.0.0/32'] } },
+    // UDP relay is enabled: the Worker carries UDP only for DNS (port 53),
+    // so DNS queries from apps can use the tunnel while other UDP traffic is
+    // rejected by the Worker instead of silently failing at the client.
     proxies: nodes.map(n => ({ name: n.name, type: 'vless', server: n.host, port: n.port, uuid: cfg.uuid,
-      udp: false, tls: n.tls, network: 'ws', ...(n.tls ? { servername: host } : {}),
+      udp: true, tls: n.tls, network: 'ws', ...(n.tls ? { servername: host } : {}),
       'ws-opts': { path: '/?ed=2560', headers: { Host: host } } })),
     'proxy-groups': [
       { name: '自动选择', type: 'url-test', url: 'https://www.gstatic.com/generate_204', interval: 300, tolerance: 50, proxies: names },

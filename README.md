@@ -7,7 +7,7 @@ A Cloudflare Worker VLESS-over-WebSocket proxy with **strict D1-based traffic qu
 ## Features
 
 - **VLESS over WebSocket** proxy, single-UUID model, no hardcoded accounts.
-- **Strict quota**: every payload chunk (up to 64 KiB) is charged with one atomic D1 conditional write, so concurrent connections can never push usage past the cap. First-packet payload, uploads, downloads and DNS queries/responses are counted; protocol overhead (VLESS, WebSocket, TLS, DNS length prefixes) is not.
+- **Batched quota**: usage is buffered per connection and flushed to D1 every 1 MiB or 1 s with one atomic conditional write, so the recorded usage can never exceed the cap (the D1 free tier allows 100k row writes/day — per-chunk writes would cap a tunnel at ~6.4 GiB/day). First-packet payload, uploads, downloads and DNS queries/responses are counted; protocol overhead (VLESS, WebSocket, TLS, DNS length prefixes) is not.
 - **Expiry control**: new connections are refused after the expiry date; existing connections are closed by a timer and a pre-forward check.
 - **13 nodes** (`ip1`…`ip13` / `pt1`…`pt13`), slots 1–7 non-TLS, 8–13 TLS; country-label node names (e.g. `美国🇺🇸-1`). Remaining traffic is not written into node names — it appears on the status page and in the subscription `Profile-Title` (`Country | remaining xx.xxG | expiry date`).
 - **Six subscription formats**: generic Base64 (all nodes / TLS-only), Clash Meta / Mihomo (all / TLS-only), Sing-box (all / TLS-only), plus per-node subscriptions and lazily loaded SVG QR codes.
@@ -42,7 +42,7 @@ After publishing, open `https://<your-domain>/<your-UUID>` on the Worker's real 
 | `D1` | Yes | D1 database binding. If it is missing or unhealthy, proxy requests are refused — never served without billing. |
 | `COUNTRY` | No | Country code, Chinese name, flag, or a combination; default `US`. Display label only, it does not select the exit region. |
 | `TOTAL_TRAFFIC` | No | Total quota in GiB (1024³ bytes); default `100`; decimals allowed, `0` disables the service. |
-| `EXPIRE_DATE` | No | Default `2026-12-31`; a bare date means that day **UTC 23:59:59.999**. ISO timestamps with a timezone are also accepted, e.g. `2026-12-31T23:59:59+08:00`. |
+| `EXPIRE_DATE` | No | Default `2027-12-31`; a bare date means that day **UTC 23:59:59.999**. ISO timestamps with a timezone are also accepted, e.g. `2027-12-31T23:59:59+08:00`. |
 | `proxyip` | No | Fallback TCP address, e.g. `example.com:443` or `[2001:db8::1]:443`. |
 | `cdnip` | No | Single-node entry on the status page; defaults to the original script's `www.visa.com.sg`. |
 | `ip1`…`ip13` | No | Entry address per node slot; original script defaults are kept. Use a domain or IP you have verified. |
@@ -72,14 +72,14 @@ Subscription links contain connection credentials — share them only with peopl
 ## Quota and billing model
 
 - The original `traffic(uuid, used_bytes, updated_at)` table is kept, inheriting existing `used_bytes`.
-- Billing counts **authorized forwarded payload**. Bytes are charged to the database before they are written to the network, so data lost to a failed write, a dropped client or an expiry may still be counted; there is no automatic retry or refund, to avoid double-charging or exceeding the cap.
-- When the remaining quota cannot fit the next full chunk, the connection is closed instead of sending a partial chunk.
+- Billing counts **forwarded payload**, buffered per connection and flushed to D1 every 1 MiB or 1 s with one atomic conditional write, so the recorded usage never exceeds the cap. Bytes are forwarded before they are flushed, so concurrent connections can forward up to ~1 MiB each past the cap before their next flush fails and the connection is closed. Up to 1 MiB / 1 s of usage is lost if the Worker isolate is evicted before the flush. A failed flush drops the buffered bytes instead of retrying them, so they are never charged twice.
+- When the locally known remaining quota cannot fit the next chunk, the buffered usage is flushed first and the connection is closed instead of sending a partial chunk; the flush itself refuses to record past the cap.
 - A missing database, uninitialized table, database failure or invalid configuration refuses service; error details and keys are never returned to the client.
-- Traffic is charged continuously, not only when a connection closes, so long-lived connections keep deducting.
+- Traffic is charged continuously (every 1 MiB / 1 s, plus a final flush when the connection closes), not only when a connection closes, so long-lived connections keep deducting. `/UUID/usage` and `Subscription-Userinfo` show the last flushed usage, so they can lag live traffic by up to 1 MiB / 1 s.
 
 ### Performance limits
 
-This is a **strict-billing D1 design**: every payload chunk (up to 64 KiB) costs one D1 operation, and small frames, concurrent connections and auto speed tests add queries. It costs more database operations and latency than the original write-once-on-close design and is bounded by Worker subrequest and D1 limits — do **not** treat it as an unlimited-traffic or high-throughput setup. Verify with small traffic first. For high-throughput use, manage quota and connections centrally with Durable Objects rather than lowering the charging frequency and still claiming a strict cap.
+This is a **batched-billing D1 design**: usage is buffered in memory and written to D1 every 1 MiB or 1 s, so one D1 operation covers up to 1 MiB of traffic instead of one 64 KiB chunk. That lifts the two ceilings of the old per-chunk design (100k D1 row writes/day on the free tier ≈ 6.4 GiB/day, and one D1 round-trip per chunk ≈ 1–3 MB/s per connection), but it is still bounded by Worker subrequest and D1 limits — do **not** treat it as an unlimited-traffic or high-throughput setup. Verify with small traffic first. For high-throughput use, manage quota and connections centrally with Durable Objects rather than lowering the charging frequency further and still claiming a strict cap.
 
 ## Troubleshooting (Error 1101 / 503)
 
