@@ -2,11 +2,12 @@
 
 [中文](README.zh-CN.md) | English
 
-A Cloudflare Worker VLESS-over-WebSocket proxy with **strict D1-based traffic quota** and **expiry control**. It keeps 13 node slots, six subscription formats, country labels and D1 traffic history, and adds a hard traffic cap and an expiry date. The deploy entry is `worker.js` — a single file, covered by tests, that can be pasted into the Cloudflare Worker editor. The desktop source in `reference/desktop-version.js` is for reference only and is not deployed.
+A Cloudflare Worker VLESS-over-WebSocket proxy with **strict D1-based traffic quota** and **expiry control**. It keeps 13 node slots, six subscription formats, country labels and D1 traffic history, and adds a hard traffic cap and an expiry date. The deploy entry is `worker.js` — a single file, covered by tests, that can be pasted into the Cloudflare Worker editor. The desktop source in `reference/desktop-version.js` is for reference only and is not deployed. It also ships a lightweight commercial model: buyers pick a plan and a country on `/buy`, pay by scanning the merchant's 收款码, and the owner approves the order to provision their account.
 
 ## Features
 
-- **VLESS over WebSocket** proxy, single-UUID model, no hardcoded accounts.
+- **VLESS over WebSocket** proxy. The owner UUID keeps the global quota; buyers get their own UUID, quota, expiry and country in the D1 `users` table, billed per account and isolated from each other and from the owner.
+- **Lightweight commercial model**: `/buy` lists plans and countries; the buyer pays by scanning the merchant's 收款码, submits the order, and the owner approves it in `/UUID/admin/orders` to provision the account. Payment confirmation is manual in this version — there is no WeChat/Alipay API or webhook yet (see the commercial section below).
 - **Batched quota**: usage is buffered per connection and flushed to D1 every 1 MiB or 1 s with one atomic conditional write, so the recorded usage can never exceed the cap (the D1 free tier allows 100k row writes/day — per-chunk writes would cap a tunnel at ~6.4 GiB/day). First-packet payload, uploads, downloads and DNS queries/responses are counted; protocol overhead (VLESS, WebSocket, TLS, DNS length prefixes) is not.
 - **Expiry control**: new connections are refused after the expiry date; existing connections are closed by a timer and a pre-forward check.
 - **13 nodes** by default (`ip1`…`ip13` / `pt1`…`pt13`), slots 1–7 non-TLS, 8–13 TLS; country-label node names, each carrying live remaining traffic and expiry (e.g. `美国🇺🇸-1 | 剩99.85G | 2027-12-31`). The values are current when the subscription is fetched and lag until the next update, since clients cache subscriptions. Set `NODES` to replace the list with any number of entries (`host:port#country` each), with per-node country labels (e.g. `新加坡🇸🇬-1`). The same figures also appear on the status page and in the subscription `Profile-Title` (`Country | remaining xx.xxG | expiry date`).
@@ -47,7 +48,9 @@ After publishing, open `https://<your-domain>/<your-UUID>` on the Worker's real 
 | `cdnip` | No | Single-node entry on the status page; defaults to the original script's `www.visa.com.sg`. |
 | `ip1`…`ip13` | No | Entry address per node slot; original script defaults are kept. Use a domain or IP you have verified. |
 | `pt1`…`pt13` | No | Port per node slot. TLS is bound to the slot (1–7 non-TLS, 8–13 TLS); changing a port does not change its TLS type. |
-| `NODES` | No | Configurable node list; entries separated by newlines, commas, or semicolons, each `host:port#country` (port defaults to 443, country to the `COUNTRY` label; IPv6 must be bracketed, e.g. `[2001:db8::1]:443`). Names are numbered within each country label. When unset, the 13 `ip1`…`ip13` / `pt1`…`pt13` defaults are used. |
+| `NODES` | No | Configurable node list; entries separated by newlines, commas, or semicolons, each `host:port#country` (port defaults to 443, country to the `COUNTRY` label; IPv6 must be bracketed, e.g. `[2001:db8::1]:443`). Names are numbered within each country label. When unset, the 13 `ip1`…`ip13` / `pt1`…`pt13` defaults are used. Each node also carries its 2-letter country code, which is what buyer country filtering uses. |
+| `PLANS` | No | Purchase plans as a JSON array of `{label, traffic_gb, days, price_cny}`. Default is 轻量 100G/30 days ¥9, 标准 200G/30 days ¥16, 大流量 500G/30 days ¥29. Country does not change the price. |
+| `PAY_QR_URL` | No | URL of the 收款码 (payment QR) image shown on `/buy`. Empty means no QR has been uploaded yet and the page shows a placeholder instead of a broken image. Must be an `http(s)` URL. |
 | `TLS_ONLY` | No | `true` makes all subscriptions TLS-only; default `false` keeps all node subscriptions. |
 
 Default entries are carried over from the original configuration and are not speed-tested or guaranteed reachable. Do not treat a country label as evidence of the exit region.
@@ -67,8 +70,21 @@ Default entries are carried over from the original configuration and are not spe
 | `/UUID/n1`…`/UUID/nN` | Per-node subscription (Base64 single VLESS link) |
 | `/UUID/qr/<ty\|cl\|sb\|pty\|pcl\|psb\|n1…nN>` | SVG QR code for the matching subscription link; lazily loaded, no D1 access |
 | `/` or `/ws` + WebSocket Upgrade | Proxy entry, UUID verified inside the protocol; the legacy `/?ed=2560` path still works |
+| `/buy` | Purchase page: pick a plan and a country, then pay by scanning the 收款码 and submit the order |
+| `/order/<id>` | Order status page: pending, active (subscription link, QR and single-node links), or rejected |
+| `/UUID/admin/users` | Owner only: read-only list of buyer accounts (UUID truncated, country, quota, expiry, status) |
+| `/UUID/admin/orders` | Owner only: order list with approve / reject actions for pending orders |
 
 Subscription links contain connection credentials — share them only with people allowed to use the node. Clash configs are JSON (valid YAML too) with auto-select, load-balance, manual select and direct routing for domestic traffic. Sing-box output targets the 1.12+ config format (new DNS server format and routing actions); old DNS/FakeIP and legacy inbound sniff fields are removed. Verify the generated configs by importing them into your client; auto speed tests generate real proxy traffic.
+
+## Commercial model (lightweight)
+
+- **Plans** (default, configurable via `PLANS`): 轻量 100G / 30 days — ¥9; 标准 200G / 30 days — ¥16; 大流量 500G / 30 days — ¥29. All are monthly: traffic and expiry start at activation. Country does not change the price.
+- **Flow**: the buyer opens `/buy`, picks a plan and a country, scans the merchant's 收款码 (`PAY_QR_URL`; a placeholder is shown until the merchant uploads one), optionally enters the payment transaction number, and clicks 我已付款. That creates a pending order (`orders` table) and redirects to `/order/<id>`, which only the holder of that order id can use to see the subscription.
+- **Approval is manual**: the owner opens `/UUID/admin/orders` and approves the order after confirming the payment. Approval generates the buyer's UUID, inserts their `users` row (quota = plan traffic, expiry = approval time + plan days, country = order country), and marks the order active. Approving twice provisions only once. Rejecting marks the order rejected.
+- **Per-buyer behaviour**: a buyer's subscription endpoints (`/ty`, `/cl`, `/sb` and the TLS variants) and single-node endpoints (`/n1`…`/nN`) only include nodes of their country; numbering follows the filtered list. Their status page and node names show their own remaining traffic and expiry. The owner UUID is unaffected and still sees all nodes with the global quota.
+- **Payment is semi-automatic in this version**: the 收款码 is a static image the merchant uploads; there is no WeChat/Alipay merchant API, no webhook, and no automatic payment confirmation. Merchant auto-confirm is the next step and needs merchant accounts plus API credentials.
+- **Caveats**: the order id is the only credential for `/order/<id>` — treat it as a private link. A country is only offered on `/buy` when at least one node in `NODES` resolves to that country code; with the 13 default nodes (all one country) only that country is offered.
 
 ## Quota and billing model
 
@@ -86,7 +102,7 @@ This is a **batched-billing D1 design**: usage is buffered in memory and written
 
 - `Configure one valid UUID v4 in UUID` → add the `UUID` (or `uuid`) variable/secret.
 - `D1 binding required ...` → bind a D1 database named `D1`.
-- `D1 table "traffic" is missing; run schema.sql ...` → run `schema.sql` in that database console.
+- `A D1 table is missing; run schema.sql ...` → run `schema.sql` in that database console.
 - `Invalid EXPIRE_DATE` / `Invalid TOTAL_TRAFFIC` → fix the variable.
 - If you still see 1101, you are hitting a different deployment than this repo's latest code (e.g. an older copy pasted in the console, a same-named Worker under another account, or a custom-domain route pointing elsewhere). The workflow fails when `CLOUDFLARE_ACCOUNT_ID` is missing or is not a 32-character account ID, instead of falling back to a hardcoded account.
 

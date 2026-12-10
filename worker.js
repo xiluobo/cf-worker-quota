@@ -8,7 +8,13 @@
 //    can forward up to ~1 MiB each past the cap before their next flush fails
 //    and the connection is closed;
 //  - up to 1 MiB / 1 s of usage is lost if the isolate is evicted before flush.
-// UUID and D1 are required. Run schema.sql once before deployment.
+// UUID and D1 are required. Run schema.sql once before deployment (the deploy
+// workflow runs it on every deploy; it is idempotent). Multi-user model: the
+// owner UUID in env keeps the global quota; buyers get one row each in the
+// `users` table with their own quota, expiry and country, and orders in the
+// `orders` table are confirmed manually by the owner until a payment webhook
+// replaces that step. No payment API code exists in this file.
+
 // NOTE: cloudflare:sockets is imported lazily inside openSocket only, so plain
 // HTTP routes never depend on it. The fetch handler catches every error and
 // returns a clear 4xx/5xx text response; unexpected errors are logged with a
@@ -79,12 +85,15 @@ export function expiryMs(value = '2027-12-31') {
 // `host:port#country` where port defaults to 443 and country (a code, Chinese
 // name, flag emoji, or mixed, as resolveCountry accepts) defaults to the
 // fallback country label. IPv6 must be bracketed, as in `[2001:db8::1]:443`.
-// Names are numbered within each country label.
+// Names are numbered within each country label. Each node also carries its
+// 2-letter country code ('' when it cannot be resolved); buyers are filtered
+// by that code, so a country only sells when at least one node resolves to it.
 // Returns [] when unset/empty; throws PublicError (503) on a malformed entry.
-export function parseNodeList(input, fallbackCountry) {
+export function parseNodeList(input, fallbackCountry, fallbackCode = '') {
   const raw = String(input || '').trim();
   if (!raw) return [];
   const entries = raw.split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
+  const fallback = fallbackCode || resolveCountry(fallbackCountry).code;
   const perCountry = new Map();
   const nodes = [];
   for (const entry of entries) {
@@ -105,9 +114,60 @@ export function parseNodeList(input, fallbackCountry) {
     const label = info ? (info.cn + info.flag) : fallbackCountry;
     const n = (perCountry.get(label) || 0) + 1;
     perCountry.set(label, n);
-    nodes.push({ host: validHost(host), port, tls: TLS_PORTS.has(port), name: label + '-' + n });
+    nodes.push({ host: validHost(host), port, tls: TLS_PORTS.has(port), name: label + '-' + n, country: info ? info.code : fallback });
   }
   return nodes;
+}
+
+// Purchase plans (PLANS env var): a JSON array of {label, traffic_gb, days,
+// price_cny}. Unset means the three default monthly tiers. Country does not
+// change the price in this version.
+export const DEFAULT_PLANS = Object.freeze([
+  Object.freeze({ label: '轻量', traffic_gb: 100, days: 30, price_cny: 9 }),
+  Object.freeze({ label: '标准', traffic_gb: 200, days: 30, price_cny: 16 }),
+  Object.freeze({ label: '大流量', traffic_gb: 500, days: 30, price_cny: 29 })
+]);
+export function parsePlans(input) {
+  if (!String(input || '').trim()) return DEFAULT_PLANS;
+  let raw;
+  try { raw = JSON.parse(input); } catch { throw new PublicError('Invalid PLANS JSON', 503); }
+  if (!Array.isArray(raw) || !raw.length) throw new PublicError('PLANS must be a non-empty JSON array', 503);
+  return Object.freeze(raw.map((p, i) => {
+    const label = String(p?.label || '').trim();
+    const traffic = Number(p?.traffic_gb);
+    const days = Number(p?.days);
+    const price = Number(p?.price_cny);
+    if (!label || !Number.isFinite(traffic) || traffic <= 0 || !Number.isInteger(days) || days <= 0 || !Number.isFinite(price) || price < 0)
+      throw new PublicError('Invalid PLANS entry ' + (i + 1), 503);
+    return Object.freeze({ label: label.slice(0, 50), traffic_gb: traffic, days, price_cny: price });
+  }));
+}
+
+// URL of the 收款码 (payment QR) image shown on /buy. Empty means no QR has
+// been uploaded yet; the page shows a placeholder instead of a broken image.
+// Must be an http(s) URL; anything else is a config error.
+function parsePayQrUrl(value) {
+  const s = String(value || '').trim();
+  if (!s) return '';
+  if (!/^https?:\/\//i.test(s) || s.length > 2048) throw new PublicError('PAY_QR_URL must be an http(s) URL', 503);
+  return s;
+}
+
+// Countries buyers can pick: unique 2-letter codes present in the node list.
+export function nodeCountries(nodes) {
+  const seen = new Map();
+  for (const n of nodes || []) {
+    const code = String(n.country || '').toUpperCase();
+    if (!code || seen.has(code)) continue;
+    const info = resolveCountry(code);
+    seen.set(code, { code, label: (info.cn + info.flag).slice(0, 100) });
+  }
+  return [...seen.values()];
+}
+
+export function countryLabel(code) {
+  const info = resolveCountry(code);
+  return (info.cn + info.flag).slice(0, 100) || String(code || '');
 }
 
 export function readConfig(env) {
@@ -119,14 +179,15 @@ export function readConfig(env) {
   const info = resolveCountry(env.COUNTRY || 'US');
   const country = (info.cn + info.flag).slice(0, 100);
   const tlsOnly = String(env.TLS_ONLY ?? 'false').toLowerCase() === 'true';
-  const configuredNodes = parseNodeList(env.NODES, country);
+  const configuredNodes = parseNodeList(env.NODES, country, info.code);
   return Object.freeze({
-    uuid, total, expires: expiryMs(env.EXPIRE_DATE), country, tlsOnly,
+    uuid, total, expires: expiryMs(env.EXPIRE_DATE), country, countryCode: info.code, tlsOnly,
+    plans: parsePlans(env.PLANS), payQrUrl: parsePayQrUrl(env.PAY_QR_URL),
     proxy: parseEndpoint(env.proxyip),
     cdnip: validHost(env.cdnip || 'www.visa.com.sg'),
     nodes: configuredNodes.length ? configuredNodes : DEFAULT_HOSTS.map((h, i) => ({
       host: validHost(env['ip' + (i + 1)] || h), port: portNumber(env['pt' + (i + 1)] || DEFAULT_PORTS[i]),
-      tls: i >= 7, name: country + '-' + (i + 1)
+      tls: i >= 7, name: country + '-' + (i + 1), country: info.code
     }))
   });
 }
@@ -161,6 +222,124 @@ export async function getUsage(db, cfg) {
     expired: Date.now() >= cfg.expires, exhausted: used >= cfg.total };
 }
 
+// ---- Multi-user accounts (users table) ----
+// Resolve a path UUID to an account: the owner (env UUID, global quota in the
+// `traffic` table) or a buyer row in `users`. Returns null for an unknown UUID.
+// The returned account carries everything handleRequest and openTunnel need:
+// uuid, total, expires, country code ('' = all nodes), status, used, source.
+export async function resolveAccount(db, cfg, uuid) {
+  const id = String(uuid || '').trim().toLowerCase();
+  if (!UUID_RE.test(id)) return null;
+  if (equalUUID(id, cfg.uuid)) {
+    const usage = await getUsage(db, cfg);
+    return { uuid: cfg.uuid, total: cfg.total, expires: cfg.expires, country: '', status: 'active', used: usage.used, source: 'owner' };
+  }
+  const row = await db.prepare('SELECT total_bytes, used_bytes, expires_ms, country, status FROM users WHERE uuid = ?').bind(id).first();
+  if (!row) return null;
+  const total = Number(row.total_bytes);
+  const used = Number(row.used_bytes ?? 0);
+  const expires = Number(row.expires_ms);
+  if (!Number.isSafeInteger(total) || total < 0 || !Number.isSafeInteger(used) || used < 0 || !Number.isSafeInteger(expires))
+    throw new PublicError('Invalid stored user', 503);
+  return { uuid: id, total, expires, country: String(row.country || ''), status: String(row.status || 'active'), used, source: 'user' };
+}
+
+// Usage object for a resolved account; same shape as getUsage returns.
+export function accountUsage(account) {
+  const used = account.used;
+  return { used, total: account.total, remaining: Math.max(0, account.total - used), expires: account.expires,
+    remainingDays: Math.max(0, (account.expires - Date.now()) / 86400000),
+    expired: Date.now() >= account.expires, exhausted: used >= account.total };
+}
+
+// Per-request config for a resolved account: the account's UUID/quota/expiry,
+// its country label (or the owner's when it has none), and — for buyers with
+// a country — only that country's nodes. `table` tells charge()/UsageLedger
+// which D1 table the usage is billed to. The owner keeps the global quota.
+export function effectiveConfig(cfg, account) {
+  if (account.source === 'owner') return { ...cfg, table: 'traffic' };
+  const code = String(account.country || '').toUpperCase();
+  const nodes = code ? cfg.nodes.filter(n => String(n.country || '').toUpperCase() === code) : cfg.nodes;
+  return { ...cfg, uuid: account.uuid, total: account.total, expires: account.expires,
+    country: code ? countryLabel(code) : cfg.country, nodes, table: 'users' };
+}
+
+// UUID carried by a VLESS header (bytes 1..16); null when the header is too short.
+export function uuidFromHeader(data) {
+  if (!data || data.length < 17) return null;
+  const hex = Array.from(data.subarray(1, 17), b => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`.toLowerCase();
+}
+
+// ---- Orders (orders table) ----
+export async function getOrder(db, id) {
+  const row = await db.prepare(`SELECT id, plan_label, traffic_gb, days, price_cny, amount_cny,
+    country, status, buyer_txn, created_ms, activated_ms, uuid FROM orders WHERE id = ?`).bind(String(id || '').trim()).first();
+  if (!row) return null;
+  return { id: row.id, plan_label: row.plan_label, traffic_gb: Number(row.traffic_gb), days: Number(row.days),
+    price_cny: Number(row.price_cny), amount_cny: Number(row.amount_cny), country: String(row.country || ''),
+    status: String(row.status), buyer_txn: String(row.buyer_txn || ''), created_ms: Number(row.created_ms),
+    activated_ms: row.activated_ms == null ? null : Number(row.activated_ms), uuid: row.uuid || null };
+}
+
+function randomOrderId() {
+  const bytes = new Uint8Array(5);
+  crypto.getRandomValues(bytes);
+  return 'ORD-' + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+}
+
+export async function createOrderRow(db, plan, country, buyerTxn) {
+  let id = null;
+  for (let i = 0; i < 5; i++) {
+    id = randomOrderId();
+    try {
+      await db.prepare(`INSERT INTO orders (id, plan_label, traffic_gb, days, price_cny, amount_cny,
+        country, status, buyer_txn, created_ms, activated_ms, uuid)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL)`)
+        .bind(id, plan.label, plan.traffic_gb, plan.days, plan.price_cny, plan.price_cny, country, buyerTxn, Date.now()).first();
+      break;
+    } catch (error) {
+      if (/UNIQUE|PRIMARY KEY|constraint/i.test(String(error?.message || '')) && i < 4) continue;
+      throw storageError(error);
+    }
+    id = null;
+  }
+  if (!id) throw new PublicError('Could not create order; please retry', 503);
+  return id;
+}
+
+// Approve a pending order: claim it (the UPDATE only matches while pending,
+// so a second approve is a no-op), then create the buyer row. Traffic and
+// expiry start at approval, not at order time. If a previous approve claimed
+// the order but the user insert failed, this re-run heals it (INSERT OR IGNORE).
+export async function approveOrder(db, orderId) {
+  const order = await getOrder(db, orderId);
+  if (!order) throw new PublicError('Order not found', 404);
+  if (order.status === 'rejected') throw new PublicError('Order was rejected', 400);
+  let uuid = order.uuid;
+  let activated = order.activated_ms;
+  if (order.status === 'pending') {
+    uuid = crypto.randomUUID();
+    activated = Date.now();
+    const claimed = await db.prepare(`UPDATE orders SET status = 'active', uuid = ?, activated_ms = ?
+      WHERE id = ? AND status = 'pending' RETURNING id`).bind(uuid, activated, order.id).first();
+    if (!claimed) return { order: await getOrder(db, order.id), provisioned: false };
+  }
+  const expires = activated + order.days * 86400000;
+  await db.prepare(`INSERT OR IGNORE INTO users (uuid, total_bytes, used_bytes, expires_ms, country, status, created_ms, note)
+    VALUES (?, ?, 0, ?, ?, 'active', ?, ?)`)
+    .bind(uuid, Math.round(order.traffic_gb * GIB), expires, order.country, activated, 'order:' + order.id).first();
+  return { order: { ...order, status: 'active', uuid, activated_ms: activated }, provisioned: true };
+}
+
+export async function rejectOrder(db, orderId) {
+  const order = await getOrder(db, orderId);
+  if (!order) throw new PublicError('Order not found', 404);
+  if (order.status === 'pending')
+    await db.prepare(`UPDATE orders SET status = 'rejected' WHERE id = ? AND status = 'pending'`).bind(order.id).first();
+  return { ...order, status: order.status === 'pending' ? 'rejected' : order.status };
+}
+
 // Display name for a node: country-flag base name plus live remaining traffic
 // and expiry date when usage is available (e.g. `美国🇺🇸-1 | 剩99.85G | 2027-12-31`).
 // The values are current when the subscription is fetched; clients cache the
@@ -186,11 +365,19 @@ export function parseSingleNode(kind, count = DEFAULT_HOSTS.length) {
 
 // Each statement is atomic across concurrent connections and Worker isolates.
 // No automatic retry: an ambiguous write must not accidentally charge twice.
+// `cfg.table` selects the billing table: 'traffic' for the owner, 'users' for
+// buyers (their row is created at approval, so an UPDATE is enough there).
 export async function charge(db, cfg, bytes) {
   if (Date.now() >= cfg.expires) throw new PublicError('Subscription expired', 403);
   if (!Number.isSafeInteger(bytes) || bytes < 0) throw new Error('Invalid byte count');
   if (!bytes) return;
   if (bytes > cfg.total) throw new PublicError('Quota exhausted', 403);
+  if ((cfg.table || 'traffic') === 'users') {
+    const row = await db.prepare(`UPDATE users SET used_bytes = used_bytes + ?
+      WHERE uuid = ? AND used_bytes <= ? - ? RETURNING used_bytes`).bind(bytes, cfg.uuid, cfg.total, bytes).first();
+    if (!row) throw new PublicError('Quota exhausted', 403);
+    return;
+  }
   const row = await db.prepare(`INSERT INTO traffic (uuid, used_bytes, updated_at) VALUES (?, ?, ?)
     ON CONFLICT(uuid) DO UPDATE SET used_bytes = traffic.used_bytes + excluded.used_bytes,
     updated_at = excluded.updated_at WHERE traffic.used_bytes <= ? - excluded.used_bytes
@@ -276,7 +463,7 @@ function storageError(error) {
   if (error instanceof PublicError) return error;
   const text = String(error?.message || error || '');
   let message = '';
-  if (/no such table/i.test(text)) message = 'D1 table "traffic" is missing; run schema.sql on the bound database';
+  if (/no such table/i.test(text)) message = 'A D1 table is missing; run schema.sql on the bound database';
   else if (/D1_ERROR|SQLITE_|SQLITE |D1_TYPE|D1 /i.test(text)) message = 'D1 database error; check the D1 binding and its database';
   if (!message) return error;
   const wrapped = new PublicError(message, 503);
@@ -342,44 +529,62 @@ async function handleRequest(request, env, ctx) {
   if (!env || typeof env !== 'object') throw new PublicError('Worker environment unavailable', 503);
   const cfg = readConfig(env);
   const url = new URL(request.url);
-  if (request.method !== 'GET' && request.method !== 'HEAD') return response('Method not allowed', 405, undefined, { Allow: 'GET, HEAD' });
-  // A tunnel is only a GET upgrade. HEAD with Upgrade must not return 101.
   const ws = request.method === 'GET' && request.headers.get('Upgrade')?.toLowerCase() === 'websocket';
   const parts = url.pathname.split('/');
+  // Public purchase routes (no UUID in the path): /buy, /buy/order, /order/<id>.
+  if (parts[1] === 'buy' || parts[1] === 'order') {
+    if (ws) return response('Not found', 404);
+    return handlePublic(request, env, cfg, url, parts);
+  }
   const kind = parts[2] || '';
-  if (ws) {
-    if (url.pathname !== '/' && url.pathname !== '/ws') return response('Not found', 404); // Client-supplied ProxyIP overrides are deliberately removed.
-  } else {
+  // Admin lives under the owner UUID and is checked before the GET/HEAD gate
+  // so POST actions are reachable. Any other UUID gets a plain 404.
+  if (kind === 'admin') {
     if (parts.length < 2 || !equalUUID(parts[1], cfg.uuid)) return response('Not found', 404);
-    // QR images are rendered on demand so the page itself stays cheap (Free plan CPU limit).
-    if (kind === 'qr' && parts.length === 4) return qrResponse(cfg, url, parts[3]);
-    if (parts.length > 3 || (!TYPES.has(kind) && parseSingleNode(kind, cfg.nodes.length) < 0)) return response('Not found', 404);
+    return handleAdmin(request, env, cfg, url, parts);
   }
-  const db = database(env);
-  let usage;
-  try { usage = await getUsage(db, cfg); } catch (error) { throw storageError(error); }
+  if (request.method !== 'GET' && request.method !== 'HEAD') return response('Method not allowed', 405, undefined, { Allow: 'GET, HEAD' });
   if (ws) {
-    if (usage.expired || usage.exhausted) return response(usage.expired ? 'Subscription expired' : 'Quota exhausted', 403);
+    // A tunnel carries no UUID in its URL; the user is resolved from the
+    // VLESS header inside openTunnel, so no quota check happens here.
+    if (url.pathname !== '/' && url.pathname !== '/ws') return response('Not found', 404); // Client-supplied ProxyIP overrides are deliberately removed.
     if (!ctx || typeof ctx.waitUntil !== 'function') throw new PublicError('Execution context unavailable', 503);
-    return openTunnel(request, cfg, db, ctx, usage.used);
+    return openTunnel(request, cfg, database(env), ctx);
   }
+  if (parts.length < 2 || !UUID_RE.test(parts[1])) return response('Not found', 404);
+  const db = database(env);
+  let account;
+  try { account = await resolveAccount(db, cfg, parts[1].toLowerCase()); } catch (error) { throw storageError(error); }
+  if (!account) return response('Not found', 404);
+  const usage = accountUsage(account);
+  const rcfg = effectiveConfig(cfg, account);
+  // QR images are rendered on demand so the page itself stays cheap (Free plan CPU limit).
+  // The account was already resolved above, so a QR is only rendered for a real account.
+  if (kind === 'qr' && parts.length === 4) return qrResponse(rcfg, url, parts[3]);
+  // Node-number validity is checked against this account's (possibly filtered) node list.
+  if (parts.length > 3 || (!TYPES.has(kind) && parseSingleNode(kind, rcfg.nodes.length) < 0)) return response('Not found', 404);
   if (kind === 'usage') return response(JSON.stringify(usage), 200, 'application/json; charset=utf-8');
+  // The status page stays inspectable when the account is unusable; the
+  // subscription endpoints are blocked instead.
+  const blocked = account.status !== 'active' ? 'Account disabled'
+    : usage.expired ? 'Subscription expired' : usage.exhausted ? 'Quota exhausted' : null;
   const host = url.hostname;
   const headers = {
     // Legacy usage has no directional split. Report its aggregate as download.
-    'Subscription-Userinfo': `upload=0; download=${usage.used}; total=${cfg.total}; expire=${Math.floor(cfg.expires / 1000)}`,
-    'Profile-Update-Interval': '6', 'Profile-Title': 'base64:' + utf8Base64(cfg.country + ' | 剩' + (usage.remaining / GIB).toFixed(2) + 'G | ' + new Date(cfg.expires).toISOString().slice(0, 10)),
-    'Profile-Web-Page-Url': url.origin + '/' + cfg.uuid
+    'Subscription-Userinfo': `upload=0; download=${usage.used}; total=${rcfg.total}; expire=${Math.floor(rcfg.expires / 1000)}`,
+    'Profile-Update-Interval': '6', 'Profile-Title': 'base64:' + utf8Base64(rcfg.country + ' | 剩' + (usage.remaining / GIB).toFixed(2) + 'G | ' + new Date(rcfg.expires).toISOString().slice(0, 10)),
+    'Profile-Web-Page-Url': url.origin + '/' + rcfg.uuid
   };
   // Display names carry live remaining traffic and expiry; node host/port/tls unchanged.
-  const displayNodes = withDisplayNames(cfg.nodes, usage);
-  if (!kind) return renderPage(cfg, usage, url.origin, displayNodes);
+  const displayNodes = withDisplayNames(rcfg.nodes, usage);
+  if (!kind) return renderPage(rcfg, usage, url.origin, displayNodes, account.status !== 'active' ? '已停用' : null);
+  if (blocked) return response(blocked, 403);
   const single = parseSingleNode(kind, displayNodes.length);
-  if (single >= 0) return response(utf8Base64(vlessURI(cfg, host, displayNodes[single])), 200, undefined, headers);
-  const nodes = displayNodes.filter(n => !(cfg.tlsOnly || kind.startsWith('p')) || n.tls);
-  if (kind.endsWith('ty')) return response(utf8Base64(nodes.map(n => vlessURI(cfg, host, n)).join('\n')), 200, undefined, headers);
-  if (kind.endsWith('cl')) return response(clashConfig(cfg, host, nodes), 200, 'text/yaml; charset=utf-8', headers);
-  return response(JSON.stringify(singboxConfig(cfg, host, nodes), null, 2), 200, 'application/json; charset=utf-8', headers);
+  if (single >= 0) return response(utf8Base64(vlessURI(rcfg, host, displayNodes[single])), 200, undefined, headers);
+  const nodes = displayNodes.filter(n => !(rcfg.tlsOnly || kind.startsWith('p')) || n.tls);
+  if (kind.endsWith('ty')) return response(utf8Base64(nodes.map(n => vlessURI(rcfg, host, n)).join('\n')), 200, undefined, headers);
+  if (kind.endsWith('cl')) return response(clashConfig(rcfg, host, nodes), 200, 'text/yaml; charset=utf-8', headers);
+  return response(JSON.stringify(singboxConfig(rcfg, host, nodes), null, 2), 200, 'application/json; charset=utf-8', headers);
 }
 
 // /UUID/qr/<ty|cl|sb|pty|pcl|psb|n1..nN> -> SVG QR code of that subscription link. No D1 access.
@@ -394,6 +599,152 @@ function qrResponse(cfg, url, target) {
   }
   return response(svg, 200, 'image/svg+xml; charset=utf-8',
     { 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'" });
+}
+
+// ---- Public purchase pages (no UUID in the path) ----
+// Minimal page shell for form pages (no JavaScript). img-src allows https so
+// the merchant's 收款码 image can be hosted anywhere; form-action is self.
+function simplePage(title, body, imgSrc = "'none'") {
+  const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHTML(title)}</title>
+  <style>*{box-sizing:border-box}body{font:16px/1.6 system-ui;margin:0;background:#f2f5f9;color:#172437}main{max-width:640px;margin:40px auto;padding:24px}section{background:white;padding:24px;border-radius:16px;margin:18px 0}h1{margin:0}small{color:#526273}label{display:block;margin-top:12px}input,select{width:100%;padding:10px;border:1px solid #bcc8d7;border-radius:6px}input[type=radio]{width:auto}button{margin-top:16px;padding:10px 18px;border:0;border-radius:6px;background:#145ad3;color:white;cursor:pointer}table{width:100%;border-collapse:collapse}td,th{border-bottom:1px solid #e3e9f0;padding:8px 4px;text-align:left;vertical-align:top}.qr{border:2px dashed #bcc8d7;border-radius:12px;padding:24px;text-align:center;color:#526273}.qr img{max-width:260px;width:100%}details{margin:8px 0}summary{cursor:pointer;color:#145ad3}details img{display:block;margin:10px 0}</style></head>
+  <body><main><h1>${escapeHTML(title)}</h1>${body}</main></body></html>`;
+  return response(html, 200, 'text/html; charset=utf-8', { 'Content-Security-Policy': `default-src 'none'; img-src ${imgSrc}; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'` });
+}
+
+function redirect303(location) {
+  return new Response(null, { status: 303, headers: { Location: location, 'Cache-Control': 'no-store' } });
+}
+
+async function handlePublic(request, env, cfg, url, parts) {
+  if (parts[1] === 'buy') {
+    if (parts.length === 2 && request.method === 'GET') return renderBuyPage(cfg, url);
+    if (parts.length === 3 && parts[2] === 'order' && request.method === 'POST') return createOrderEndpoint(request, cfg, database(env), url);
+    if (parts.length === 2 || (parts.length === 3 && parts[2] === 'order')) return response('Method not allowed', 405, undefined, { Allow: 'GET, POST' });
+    return response('Not found', 404);
+  }
+  if (parts[1] === 'order') {
+    if (parts.length === 3 && request.method === 'GET') return renderOrderPage(cfg, database(env), url, parts[2]);
+    if (parts.length === 3) return response('Method not allowed', 405, undefined, { Allow: 'GET' });
+    return response('Not found', 404);
+  }
+  return response('Not found', 404);
+}
+
+// /buy step 1: pick a plan and a country (GET form). Step 2 (plan + country in
+// the query): show the amount and the 收款码, then the "我已付款" form.
+function renderBuyPage(cfg, url) {
+  const e = escapeHTML;
+  const countries = nodeCountries(cfg.nodes);
+  if (!countries.length) return simplePage('购买流量', `<section><p>暂无可选国家，请稍后再试。</p></section>`);
+  const planIndex = Number(url.searchParams.get('plan'));
+  const countryCode = String(url.searchParams.get('country') || '').trim().toUpperCase();
+  const plan = Number.isInteger(planIndex) ? cfg.plans[planIndex] : undefined;
+  const country = countries.find(c => c.code === countryCode) || null;
+  if (plan && country) {
+    const qr = cfg.payQrUrl
+      ? `<div class="qr"><img src="${e(cfg.payQrUrl)}" alt="收款码"></div>`
+      : `<div class="qr">收款码待商家上传</div>`;
+    return simplePage('付款', `<section><p>套餐：${e(plan.label)} · ${plan.traffic_gb}G / ${plan.days}天<br>国家：${e(country.label)}<br>应付金额：<strong>¥${plan.price_cny}</strong></p><p><small>请按上方金额付款。流量与有效期自商家确认开通时起算。</small></p>${qr}
+    <form method="post" action="/buy/order"><input type="hidden" name="plan" value="${cfg.plans.indexOf(plan)}"><input type="hidden" name="country" value="${country.code}">
+    <label>交易单号（可选，填微信/支付宝付款后的单号方便核对）<input name="buyer_txn" maxlength="128" autocomplete="off"></label>
+    <button type="submit">我已付款</button></form><p><a href="/buy">重新选择</a></p></section>`, "'self' https:");
+  }
+  const planOptions = cfg.plans.map((p, i) => `<label><input type="radio" name="plan" value="${i}"${i === 0 ? ' checked' : ''}> ${e(p.label)} · ${p.traffic_gb}G / ${p.days}天 · ¥${p.price_cny}</label>`).join('');
+  const countryOptions = countries.map(c => `<option value="${c.code}">${e(c.label)}</option>`).join('');
+  return simplePage('购买流量', `<section><form method="get" action="/buy"><p>选择套餐：</p>${planOptions}
+  <label>国家<select name="country">${countryOptions}</select></label>
+  <button type="submit">查看收款码</button></form><p><small>流量与有效期自商家确认开通时起算；国家不加价。</small></p></section>`);
+}
+
+async function createOrderEndpoint(request, cfg, db, url) {
+  let form;
+  try { form = await request.formData(); } catch { throw new PublicError('Invalid form data', 400); }
+  const planIndex = Number(form.get('plan'));
+  const country = String(form.get('country') || '').trim().toUpperCase();
+  const buyerTxn = String(form.get('buyer_txn') || '').trim().slice(0, 128);
+  const plan = Number.isInteger(planIndex) ? cfg.plans[planIndex] : undefined;
+  if (!plan) throw new PublicError('Invalid plan', 400);
+  if (!nodeCountries(cfg.nodes).some(c => c.code === country)) throw new PublicError('Invalid country', 400);
+  let id;
+  try { id = await createOrderRow(db, plan, country, buyerTxn); } catch (error) { throw storageError(error); }
+  return redirect303('/order/' + id);
+}
+
+async function renderOrderPage(cfg, db, url, orderId) {
+  const e = escapeHTML;
+  let order;
+  try { order = await getOrder(db, orderId); } catch (error) { throw storageError(error); }
+  if (!order) return response('Not found', 404);
+  const head = `<section><p>订单号：${e(order.id)}<br>套餐：${e(order.plan_label)} · ${order.traffic_gb}G / ${order.days}天<br>国家：${e(countryLabel(order.country))}<br>金额：¥${order.amount_cny}${order.buyer_txn ? '<br>交易单号：' + e(order.buyer_txn) : ''}<br>下单时间：${e(new Date(order.created_ms).toISOString())}</p>`;
+  if (order.status === 'pending')
+    return simplePage('订单待确认', head + `<p><strong>等待商家确认收款。</strong></p><p><small>请保留此页面；商家确认后刷新即可看到订阅链接。</small></p></section>`);
+  if (order.status === 'rejected')
+    return simplePage('订单未通过', head + `<p><strong>订单未通过审核。</strong></p><p><small>如有疑问请联系商家。</small></p></section>`);
+  let account = null;
+  try { account = order.uuid ? await resolveAccount(db, cfg, order.uuid) : null; } catch (error) { throw storageError(error); }
+  if (!account) return simplePage('订单已开通', head + `<p>账号未找到，请联系商家。</p></section>`);
+  const usage = accountUsage(account);
+  const nodes = withDisplayNames(effectiveConfig(cfg, account).nodes, usage);
+  const sub = url.origin + '/' + account.uuid + '/ty';
+  const nodeLinks = nodes.map((n, i) => `<label>${e(n.name)} · 订阅</label><input readonly value="${e(url.origin + '/' + account.uuid + '/n' + (i + 1))}">`).join('');
+  return simplePage('订单已开通', head + `<p><strong>已开通：</strong>剩余 ${(usage.remaining / GIB).toFixed(2)}G · 到期 ${e(new Date(account.expires).toISOString().slice(0, 10))}</p>
+  <label>通用订阅</label><input readonly value="${e(sub)}">
+  <details><summary>订阅二维码</summary><img loading="lazy" width="160" height="160" alt="订阅二维码" src="${e(url.origin + '/' + account.uuid + '/qr/ty')}"></details>
+  ${nodeLinks}</section>`, "'self'");
+}
+
+// ---- Admin (owner UUID only) ----
+async function handleAdmin(request, env, cfg, url, parts) {
+  const sub = parts[3] || '';
+  const db = database(env);
+  if (sub === 'users' && parts.length === 4 && request.method === 'GET') {
+    let rows;
+    try { ({ results: rows } = await db.prepare('SELECT uuid, total_bytes, used_bytes, expires_ms, country, status, created_ms FROM users ORDER BY created_ms DESC').bind().all()); } catch (error) { throw storageError(error); }
+    return renderAdminUsers(rows || []);
+  }
+  if (sub === 'orders' && parts.length === 4) {
+    if (request.method === 'GET') {
+      let rows;
+      try { ({ results: rows } = await db.prepare('SELECT id, plan_label, traffic_gb, days, price_cny, amount_cny, country, status, buyer_txn, created_ms, activated_ms, uuid FROM orders ORDER BY created_ms DESC').bind().all()); } catch (error) { throw storageError(error); }
+      return renderAdminOrders(rows || [], url.pathname);
+    }
+    if (request.method === 'POST') return adminOrderAction(request, db, url);
+    return response('Method not allowed', 405, undefined, { Allow: 'GET, POST' });
+  }
+  return response('Not found', 404);
+}
+
+function renderAdminUsers(rows) {
+  const e = escapeHTML;
+  const body = rows.length ? `<section><table><tr><th>UUID</th><th>国家</th><th>额度</th><th>已用</th><th>剩余</th><th>到期</th><th>状态</th></tr>${rows.map(r => {
+    const total = Number(r.total_bytes), used = Number(r.used_bytes ?? 0);
+    return `<tr><td>${e(String(r.uuid).slice(0, 8))}…</td><td>${e(countryLabel(r.country))}</td><td>${(total / GIB).toFixed(2)}G</td><td>${(used / GIB).toFixed(2)}G</td><td>${(Math.max(0, total - used) / GIB).toFixed(2)}G</td><td>${e(new Date(Number(r.expires_ms)).toISOString().slice(0, 10))}</td><td>${e(r.status)}</td></tr>`;
+  }).join('')}</table></section>` : `<section><p>暂无用户。</p></section>`;
+  return simplePage('用户管理', body);
+}
+
+function renderAdminOrders(rows, path) {
+  const e = escapeHTML;
+  const body = rows.length ? `<section><table><tr><th>订单号</th><th>套餐</th><th>国家</th><th>金额</th><th>交易单号</th><th>状态</th><th>下单时间</th><th>操作</th></tr>${rows.map(r => {
+    const action = r.status === 'pending'
+      ? `<form method="post" action="${e(path)}" style="display:inline"><input type="hidden" name="id" value="${e(r.id)}"><input type="hidden" name="action" value="approve"><button type="submit">通过</button></form> <form method="post" action="${e(path)}" style="display:inline"><input type="hidden" name="id" value="${e(r.id)}"><input type="hidden" name="action" value="reject"><button type="submit">拒绝</button></form>`
+      : `<a href="/order/${e(r.id)}">查看</a>`;
+    return `<tr><td>${e(r.id)}</td><td>${e(r.plan_label)} · ${r.traffic_gb}G/${r.days}天</td><td>${e(countryLabel(r.country))}</td><td>¥${r.amount_cny}</td><td>${e(r.buyer_txn || '')}</td><td>${e(r.status)}</td><td>${e(new Date(Number(r.created_ms)).toISOString().slice(0, 10))}</td><td>${action}</td></tr>`;
+  }).join('')}</table></section>` : `<section><p>暂无订单。</p></section>`;
+  return simplePage('订单管理', body);
+}
+
+async function adminOrderAction(request, db, url) {
+  let form;
+  try { form = await request.formData(); } catch { throw new PublicError('Invalid form data', 400); }
+  const action = String(form.get('action') || '');
+  const id = String(form.get('id') || '').trim();
+  try {
+    if (action === 'approve') await approveOrder(db, id);
+    else if (action === 'reject') await rejectOrder(db, id);
+    else throw new PublicError('Invalid action', 400);
+  } catch (error) { throw storageError(error); }
+  return redirect303(url.pathname);
 }
 
 export default {
@@ -467,7 +818,7 @@ export function decodeEarlyData(value) {
   catch { throw new PublicError('Invalid early data'); }
 }
 
-function openTunnel(request, cfg, db, ctx, initialUsed = 0) {
+function openTunnel(request, cfg, db, ctx) {
   const early = decodeEarlyData(request.headers.get('sec-websocket-protocol'));
   const pair = new WebSocketPair();
   const client = pair[0], ws = pair[1];
@@ -479,9 +830,10 @@ function openTunnel(request, cfg, db, ctx, initialUsed = 0) {
   let destination = null, socket = null, writer = null, sentHeader = false;
   let chain = Promise.resolve(), expiryTimer, idleTimer;
   const abort = new AbortController();
-  // Batched billing for this connection; a timer-flush failure (e.g. D1
-  // outage) closes the tunnel instead of letting traffic run unaccounted.
-  const ledger = new UsageLedger(db, cfg, initialUsed, { onFlushError: error => fail(error) });
+  // The tunnel URL carries no UUID, so the account is resolved from the VLESS
+  // header the first time consume() has 17+ bytes. effCfg/ledger are set then;
+  // until that point authorize() refuses and stop() skips the flush.
+  let account = null, effCfg = cfg, ledger = null;
   function stop(code = 1000, reason = 'Connection closed') {
     if (stopped) return;
     stopped = true;
@@ -490,7 +842,7 @@ function openTunnel(request, cfg, db, ctx, initialUsed = 0) {
     // up to 1 MiB / 1 s of accounting. Failures are swallowed here: the
     // connection is already stopping, and the timer flush is the path that
     // surfaces a mid-connection D1 failure.
-    try { ledger.clearTimer(); keep(ledger.flush().catch(() => {})); } catch {}
+    if (ledger) { try { ledger.clearTimer(); keep(ledger.flush().catch(() => {})); } catch {} }
     try { abort.abort(); } catch {}
     try {
       if (socket && typeof socket.close === 'function') void Promise.resolve(socket.close()).catch(() => {});
@@ -503,7 +855,7 @@ function openTunnel(request, cfg, db, ctx, initialUsed = 0) {
   }
   function scheduleExpiry() {
     try {
-      const left = cfg.expires - Date.now();
+      const left = effCfg.expires - Date.now();
       if (left <= 0) return stop(1008, 'Subscription expired');
       expiryTimer = setTimeout(() => { try { scheduleExpiry(); } catch {} }, Math.min(left, 2147483647));
     } catch {}
@@ -520,8 +872,9 @@ function openTunnel(request, cfg, db, ctx, initialUsed = 0) {
   }
   async function authorize(n) {
     if (stopped) throw new PublicError('Connection closed');
+    if (!ledger) throw new PublicError('Connection not ready');
     await ledger.authorize(n);
-    if (stopped || Date.now() >= cfg.expires) throw new PublicError('Subscription expired or connection closed');
+    if (stopped || Date.now() >= effCfg.expires) throw new PublicError('Subscription expired or connection closed');
     touch();
   }
   async function send(data, dns = false) {
@@ -611,7 +964,23 @@ function openTunnel(request, cfg, db, ctx, initialUsed = 0) {
     if (stopped) return;
     if (!destination) {
       header = concat(header, bytes);
-      destination = parseVless(header, cfg.uuid);
+      if (!account) {
+        if (header.length < 17) { if (header.length > 1024) throw new PublicError('Header too large'); return; }
+        let resolved;
+        try { resolved = await resolveAccount(db, cfg, uuidFromHeader(header)); } catch (error) { throw storageError(error); }
+        if (!resolved) throw new PublicError('Invalid user', 403);
+        if (resolved.status !== 'active') throw new PublicError('Account disabled', 403);
+        const usage = accountUsage(resolved);
+        if (usage.expired) throw new PublicError('Subscription expired', 403);
+        if (usage.exhausted) throw new PublicError('Quota exhausted', 403);
+        account = resolved;
+        effCfg = effectiveConfig(cfg, account);
+        // Batched billing for this connection; a timer-flush failure (e.g. D1
+        // outage) closes the tunnel instead of letting traffic run unaccounted.
+        ledger = new UsageLedger(db, effCfg, account.used, { onFlushError: error => fail(error) });
+        scheduleExpiry();
+      }
+      destination = parseVless(header, effCfg.uuid);
       if (!destination) { if (header.length > 1024) throw new PublicError('Header too large'); return; }
       bytes = destination.payload; header = new Uint8Array();
       if (!destination.dns) await startTCP();
@@ -647,7 +1016,7 @@ function openTunnel(request, cfg, db, ctx, initialUsed = 0) {
     listen('message', event => enqueue(event.data));
     listen('close', () => stop());
     listen('error', () => stop(1011, 'WebSocket error'));
-    scheduleExpiry(); touch();
+    touch();
     if (early.length) enqueue(early);
   } catch (error) { fail(error); }
   return new Response(null, { status: 101, webSocket: client });
@@ -913,10 +1282,10 @@ export function qrToSVG(text, px = 160) {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${px}" height="${px}" viewBox="0 0 ${total} ${total}" shape-rendering="crispEdges"><rect width="${total}" height="${total}" fill="#fff"/><path d="${path}" fill="#000"/></svg>`;
 }
 
-function renderPage(cfg, usage, origin, displayNodes) {
+function renderPage(cfg, usage, origin, displayNodes, statusOverride = null) {
   const nonce = crypto.randomUUID().replaceAll('-', '');
   const e = escapeHTML;
-  const status = usage.expired ? '已到期' : usage.exhausted ? '流量已用尽' : '可用';
+  const status = statusOverride || (usage.expired ? '已到期' : usage.exhausted ? '流量已用尽' : '可用');
   const links = [['通用订阅', 'ty'], ['Clash Meta', 'cl'], ['Sing-box', 'sb'], ['通用订阅 · 仅 TLS', 'pty'], ['Clash Meta · 仅 TLS', 'pcl'], ['Sing-box · 仅 TLS', 'psb']];
   const single = [{ host: cfg.cdnip, port: 8443, tls: true, name: cfg.country }];
   if (!cfg.tlsOnly) single.push({ host: cfg.cdnip, port: 8880, tls: false, name: cfg.country });
