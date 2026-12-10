@@ -72,6 +72,7 @@ test('NODES parses a configurable node list with per-country names', async () =>
   assert.deepEqual(nodes[4], { host: 'www.visa.com', port: 80, tls: false, name: '美国🇺🇸-2' });
   assert.deepEqual(mod.parseNodeList('[2001:db8::1]:443#JP', fb)[0], { host: '2001:db8::1', port: 443, tls: true, name: '日本🇯🇵-1' });
   assert.equal(mod.parseNodeList('example.com#🇰🇷', fb)[0].name, '韩国🇰🇷-1');
+  assert.equal(mod.parseNodeList('example.com#MT', fb)[0].name, '马耳他🇲🇹-1');
   assert.equal(mod.parseNodeList('example.com', fb)[0].port, 443);
   for (const bad of ['example.com:0#US', 'example.com:99999#US', 'example.com:abc#US', ':443#US', 'bad host:443#US']) assert.throws(() => mod.parseNodeList(bad, fb));
   assert.equal(mod.parseSingleNode('n3', 3), 2);
