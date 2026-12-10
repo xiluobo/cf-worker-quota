@@ -17,6 +17,11 @@ class D1 {
     this.sqlite.exec('CREATE TABLE traffic(uuid TEXT PRIMARY KEY,used_bytes INTEGER DEFAULT 0,updated_at INTEGER)');
     this.sqlite.exec(`CREATE TABLE users(uuid TEXT PRIMARY KEY,total_bytes INTEGER NOT NULL,used_bytes INTEGER NOT NULL DEFAULT 0,expires_ms INTEGER NOT NULL,country TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'active',created_ms INTEGER NOT NULL,note TEXT NOT NULL DEFAULT '')`);
     this.sqlite.exec(`CREATE TABLE orders(id TEXT PRIMARY KEY,plan_label TEXT NOT NULL,traffic_gb REAL NOT NULL,days INTEGER NOT NULL,price_cny REAL NOT NULL,amount_cny REAL NOT NULL,country TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',buyer_txn TEXT NOT NULL DEFAULT '',created_ms INTEGER NOT NULL,activated_ms INTEGER,uuid TEXT)`);
+    this.sqlite.exec('CREATE TABLE rate_limits(key TEXT PRIMARY KEY,count INTEGER NOT NULL DEFAULT 0,window_start INTEGER NOT NULL)');
+    this.sqlite.exec('CREATE TABLE connections(uuid TEXT NOT NULL,conn_id TEXT NOT NULL,last_seen INTEGER NOT NULL,PRIMARY KEY (uuid, conn_id))');
+    this.sqlite.exec(`CREATE TABLE user_meta(uuid TEXT PRIMARY KEY,first_ip TEXT NOT NULL DEFAULT '',first_country TEXT NOT NULL DEFAULT '',last_ip TEXT NOT NULL DEFAULT '',last_country TEXT NOT NULL DEFAULT '',rotated_ms INTEGER NOT NULL DEFAULT 0)`);
+    this.sqlite.exec('CREATE TABLE usage_marks(uuid TEXT NOT NULL,ts INTEGER NOT NULL,used_bytes INTEGER NOT NULL,PRIMARY KEY (uuid, ts))');
+    this.sqlite.exec('CREATE TABLE audit_log(id INTEGER PRIMARY KEY AUTOINCREMENT,ts INTEGER NOT NULL,kind TEXT NOT NULL,uuid TEXT NOT NULL DEFAULT \'\',detail TEXT NOT NULL DEFAULT \'\',ip TEXT NOT NULL DEFAULT \'\')');
     this.calls = 0;
   }
   withSession() { return this; }
@@ -455,9 +460,13 @@ test('HEAD does not open a tunnel or return a body; logs redact UUIDs', async ()
 test('PLANS parses defaults and custom JSON; PAY_QR_URL must be http(s)', () => {
   assert.deepEqual(mod.parsePlans(''), mod.DEFAULT_PLANS);
   assert.deepEqual(mod.parsePlans(''), [
+    { label: '日卡', traffic_gb: 10, days: 1, price_cny: 3 },
+    { label: '周卡', traffic_gb: 50, days: 7, price_cny: 6 },
     { label: '轻量', traffic_gb: 100, days: 30, price_cny: 9 },
     { label: '标准', traffic_gb: 200, days: 30, price_cny: 16 },
-    { label: '大流量', traffic_gb: 500, days: 30, price_cny: 29 }
+    { label: '大流量', traffic_gb: 500, days: 30, price_cny: 29 },
+    { label: '季卡', traffic_gb: 300, days: 90, price_cny: 26 },
+    { label: '年卡', traffic_gb: 1000, days: 365, price_cny: 89 }
   ]);
   assert.deepEqual(mod.parsePlans('[{"label":"测试","traffic_gb":50,"days":7,"price_cny":5}]'),
     [{ label: '测试', traffic_gb: 50, days: 7, price_cny: 5 }]);
@@ -543,12 +552,12 @@ test('/buy shows default plans and the 收款码 placeholder; with PAY_QR_URL it
   const e = env({ NODES: 'www.visa.com.sg:80#SG,www.visa.com.tw:443#TW' });
   const html = await (await publicRequest(e, '/buy')).text();
   assert.equal((await publicRequest(e, '/buy')).status, 200);
-  for (const text of ['轻量', '标准', '大流量', '100G', '200G', '500G', '¥9', '¥16', '¥29', '新加坡🇸🇬', '台湾🇹🇼']) assert.ok(html.includes(text), 'buy page shows: ' + text);
-  const step2 = await (await publicRequest(e, '/buy?plan=0&country=SG')).text();
+  for (const text of ['日卡', '周卡', '轻量', '标准', '大流量', '季卡', '年卡', '10G', '50G', '100G', '200G', '500G', '300G', '1000G', '¥3', '¥6', '¥9', '¥16', '¥29', '¥26', '¥89', '新加坡🇸🇬', '台湾🇹🇼']) assert.ok(html.includes(text), 'buy page shows: ' + text);
+  const step2 = await (await publicRequest(e, '/buy?plan=2&country=SG')).text();
   assert.ok(step2.includes('收款码待商家上传'), 'no PAY_QR_URL means a clear placeholder');
   assert.ok(!step2.includes('<img'), 'no broken image without PAY_QR_URL');
   assert.ok(step2.includes('我已付款') && step2.includes('¥9'), 'step 2 shows the amount and the paid button');
-  const withQr = await (await publicRequest(env({ NODES: 'www.visa.com.sg:80#SG', PAY_QR_URL: 'https://example.com/pay.png' }), '/buy?plan=0&country=SG')).text();
+  const withQr = await (await publicRequest(env({ NODES: 'www.visa.com.sg:80#SG', PAY_QR_URL: 'https://example.com/pay.png' }), '/buy?plan=2&country=SG')).text();
   assert.ok(withQr.includes('https://example.com/pay.png'), 'step 2 shows the merchant QR image');
   assert.ok(withQr.includes('¥9'), 'step 2 shows the amount');
   assert.ok(withQr.includes('我已付款'));
@@ -557,7 +566,7 @@ test('/buy shows default plans and the 收款码 placeholder; with PAY_QR_URL it
 
 test('order flow: create, pending page, admin approve provisions once, reject', async () => {
   const e = env({ NODES: 'www.visa.com.sg:80#SG,www.visa.com.tw:443#TW' });
-  const created = await publicRequest(e, '/buy/order', formPost({ plan: '1', country: 'SG', buyer_txn: 'WX123456' }));
+  const created = await publicRequest(e, '/buy/order', formPost({ plan: '3', country: 'SG', buyer_txn: 'WX123456' }));
   assert.equal(created.status, 303);
   const location = created.headers.get('Location');
   assert.match(location, /^\/order\/ORD-[0-9A-F]{10}$/);
@@ -606,4 +615,300 @@ test('admin users list is owner-only', async () => {
   assert.ok(!list.includes(USER1), 'full buyer UUID is never shown in admin');
   assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/admin/users'), e, context())).status, 404);
   assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/admin/orders'), e, context())).status, 404);
+});
+
+test('day and year plans: orders carry the right traffic, days and price', async () => {
+  const e = env({ NODES: 'www.visa.com.sg:80#SG' });
+  // 日卡: plan 0 = 10G / 1 day / ¥3
+  const day = await publicRequest(e, '/buy/order', formPost({ plan: '0', country: 'SG', buyer_txn: '' }));
+  assert.equal(day.status, 303);
+  const dayId = day.headers.get('Location').slice('/order/'.length);
+  await request(e, '/admin/orders', formPost({ action: 'approve', id: dayId }));
+  const dayRow = e.D1.sqlite.prepare('SELECT * FROM orders WHERE id=?').get(dayId);
+  assert.equal(dayRow.plan_label, '日卡');
+  assert.equal(dayRow.traffic_gb, 10);
+  assert.equal(dayRow.days, 1);
+  assert.equal(dayRow.price_cny, 3);
+  const dayUser = e.D1.sqlite.prepare('SELECT * FROM users WHERE uuid=?').get(dayRow.uuid);
+  assert.equal(dayUser.total_bytes, 10 * 1024 ** 3);
+  assert.ok(Math.abs(dayUser.expires_ms - (dayRow.activated_ms + 1 * 86400000)) < 1000, 'day card expires 1 day after approval');
+  // 年卡: plan 6 = 1000G / 365 days / ¥89
+  const year = await publicRequest(e, '/buy/order', formPost({ plan: '6', country: 'SG', buyer_txn: '' }));
+  const yearId = year.headers.get('Location').slice('/order/'.length);
+  await request(e, '/admin/orders', formPost({ action: 'approve', id: yearId }));
+  const yearRow = e.D1.sqlite.prepare('SELECT * FROM orders WHERE id=?').get(yearId);
+  assert.equal(yearRow.plan_label, '年卡');
+  assert.equal(yearRow.traffic_gb, 1000);
+  assert.equal(yearRow.days, 365);
+  assert.equal(yearRow.price_cny, 89);
+  const yearUser = e.D1.sqlite.prepare('SELECT * FROM users WHERE uuid=?').get(yearRow.uuid);
+  assert.equal(yearUser.total_bytes, 1000 * 1024 ** 3);
+  assert.ok(Math.abs(yearUser.expires_ms - (yearRow.activated_ms + 365 * 86400000)) < 1000, 'year card expires 365 days after approval');
+  // A custom PLANS JSON still replaces the defaults.
+  const custom = env({ PLANS: '[{"label":"测试","traffic_gb":50,"days":7,"price_cny":5}]' });
+  const customHtml = await (await publicRequest(custom, '/buy')).text();
+  assert.ok(customHtml.includes('测试') && customHtml.includes('50G'));
+  assert.ok(!customHtml.includes('日卡') && !customHtml.includes('年卡'), 'custom PLANS replaces the defaults');
+});
+
+test('security settings default gracefully and validate', () => {
+  const cfg = mod.readConfig(env());
+  assert.equal(cfg.maxConnections, 3);
+  assert.equal(cfg.adminPassword, '');
+  assert.equal(cfg.turnstileSiteKey, '');
+  assert.equal(cfg.turnstileSecretKey, '');
+  assert.equal(cfg.orderLimit, 5);
+  assert.equal(cfg.orderWindowMs, 3600000);
+  assert.equal(cfg.subFetchLimit, 48);
+  assert.equal(cfg.subFetchWindowMs, 86400000);
+  assert.equal(cfg.rotateIntervalDays, 30);
+  assert.equal(cfg.spikeThreshold, 0.5);
+  assert.equal(cfg.spikeWindowMs, 86400000);
+  const custom = mod.readConfig(env({ MAX_CONNECTIONS: '5', ORDER_LIMIT: '10', SUB_FETCH_LIMIT: '100', ROTATE_INTERVAL_DAYS: '7', SPIKE_THRESHOLD: '50', ADMIN: 'pw', TURNSTILE_SITE_KEY: 'sk', TURNSTILE_SECRET_KEY: 'sec' }));
+  assert.equal(custom.maxConnections, 5);
+  assert.equal(custom.orderLimit, 10);
+  assert.equal(custom.subFetchLimit, 100);
+  assert.equal(custom.rotateIntervalDays, 7);
+  assert.equal(custom.spikeThreshold, 0.5, '50 is read as 50%');
+  assert.equal(custom.adminPassword, 'pw');
+  assert.equal(custom.turnstileSiteKey, 'sk');
+  assert.equal(custom.turnstileSecretKey, 'sec');
+  for (const bad of [{ MAX_CONNECTIONS: '0' }, { MAX_CONNECTIONS: 'abc' }, { ORDER_LIMIT: '0' }, { SPIKE_THRESHOLD: '0' }, { SPIKE_THRESHOLD: '200' }])
+    assert.throws(() => mod.readConfig(env(bad)), JSON.stringify(bad));
+});
+
+test('concurrent-connection limit: buyer capped at MAX_CONNECTIONS, owner exempt', async () => {
+  globalThis.__connect = echoConnect;
+  const e = env({ MAX_CONNECTIONS: '2' });
+  addUser(e, USER1, { totalGb: 1 });
+  const t1 = await tunnel(e); t1.ws.receive(packet(USER1, [1])); await until(() => t1.ws.sent.length === 1);
+  const t2 = await tunnel(e); t2.ws.receive(packet(USER1, [2])); await until(() => t2.ws.sent.length === 1);
+  // Third buyer connection is refused (1008, too many connections).
+  const t3 = await tunnel(e); t3.ws.receive(packet(USER1, [3])); await until(() => t3.ws.readyState === 3);
+  assert.equal(t3.ws.code, 1008);
+  await Promise.allSettled(t3.ctx.promises);
+  // Closing one frees a slot.
+  t1.ws.close(); await Promise.allSettled(t1.ctx.promises);
+  const t4 = await tunnel(e); t4.ws.receive(packet(USER1, [4])); await until(() => t4.ws.sent.length === 1);
+  // Owner is exempt: three owner connections at once are fine.
+  const o1 = await tunnel(e); o1.ws.receive(packet(UUID, [1])); await until(() => o1.ws.sent.length === 1);
+  const o2 = await tunnel(e); o2.ws.receive(packet(UUID, [2])); await until(() => o2.ws.sent.length === 1);
+  const o3 = await tunnel(e); o3.ws.receive(packet(UUID, [3])); await until(() => o3.ws.sent.length === 1);
+  for (const t of [t2, t4, o1, o2, o3]) { t.ws.close(); await Promise.allSettled(t.ctx.promises); }
+});
+
+test('admin rotates a buyer UUID: old void, new issued, audit logged', async () => {
+  const e = env();
+  addUser(e, USER1, { totalGb: 1 });
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty'), e, context())).status, 200);
+  const res = await request(e, '/admin/users', formPost({ action: 'rotate', prefix: USER1.slice(0, 12) }));
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  assert.ok(html.includes('UUID 已轮换'));
+  const m = html.match(/value="([0-9a-f-]{36})"/);
+  assert.ok(m, 'new UUID shown');
+  const next = m[1];
+  assert.notEqual(next, USER1);
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty'), e, context())).status, 404, 'old UUID void');
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + next + '/ty'), e, context())).status, 200, 'new UUID works');
+  assert.equal(e.D1.userCount(), 1, 'still one user row');
+  const log = e.D1.sqlite.prepare("SELECT * FROM audit_log WHERE kind='rotate'").all();
+  assert.equal(log.length, 1);
+  assert.ok(log[0].detail.includes('admin'));
+});
+
+test('/buy order rate limit: per-IP cap returns 429', async () => {
+  const e = env({ NODES: 'www.visa.com.sg:80#SG', ORDER_LIMIT: '2', ORDER_WINDOW_MS: '3600000' });
+  const mk = () => publicRequest(e, '/buy/order', { ...formPost({ plan: '0', country: 'SG' }), headers: { 'CF-Connecting-IP': '203.0.113.7' } });
+  assert.equal((await mk()).status, 303);
+  assert.equal((await mk()).status, 303);
+  const third = await mk();
+  assert.equal(third.status, 429);
+  assert.match(await third.text(), /Too many requests/);
+  // A different IP is unaffected.
+  const other = await publicRequest(e, '/buy/order', { ...formPost({ plan: '0', country: 'SG' }), headers: { 'CF-Connecting-IP': '198.51.100.9' } });
+  assert.equal(other.status, 303);
+});
+
+test('admin second password: UUID alone is not enough when ADMIN is set', async () => {
+  const e = env({ ADMIN: 's3cret' });
+  addUser(e, USER1, { totalGb: 1 });
+  // Without a password, admin pages redirect to the login form.
+  const users = await request(e, '/admin/users');
+  assert.equal(users.status, 303);
+  assert.equal(users.headers.get('Location'), '/' + UUID + '/admin/login');
+  const login = await (await request(e, '/admin/login')).text();
+  assert.ok(login.includes('管理员密码'));
+  // Wrong password is rejected.
+  const wrong = await request(e, '/admin/login', formPost({ password: 'nope' }));
+  assert.equal(wrong.status, 403);
+  // Right password sets the session cookie and redirects to the users list.
+  const ok = await request(e, '/admin/login', formPost({ password: 's3cret' }));
+  assert.equal(ok.status, 303);
+  const cookie = ok.headers.get('Set-Cookie');
+  assert.ok(cookie && cookie.includes('admin_session=') && cookie.includes('HttpOnly'));
+  const session = cookie.match(/admin_session=([^;]+)/)[1];
+  // The session cookie opens the admin pages.
+  const authed = await request(e, '/admin/users', { headers: { Cookie: 'admin_session=' + session } });
+  assert.equal(authed.status, 200);
+  assert.ok((await authed.text()).includes(USER1.slice(0, 8)));
+  // A POST action with the password form field also works (no cookie).
+  const disabled = await request(e, '/admin/users', formPost({ action: 'disable', prefix: USER1.slice(0, 12), password: 's3cret' }));
+  assert.equal(disabled.status, 303);
+  assert.equal(e.D1.sqlite.prepare('SELECT status FROM users WHERE uuid=?').get(USER1).status, 'disabled');
+  // A POST action with neither cookie nor password is rejected.
+  const denied = await request(e, '/admin/users', formPost({ action: 'enable', prefix: USER1.slice(0, 12) }));
+  assert.equal(denied.status, 403);
+});
+
+test('subscription-fetch rate limit: per-UUID cap returns 429, status page unaffected', async () => {
+  const e = env({ SUB_FETCH_LIMIT: '3', SUB_FETCH_WINDOW_MS: '86400000' });
+  for (let i = 0; i < 3; i++) assert.equal((await request(e, '/ty')).status, 200);
+  const over = await request(e, '/ty');
+  assert.equal(over.status, 429);
+  assert.match(await over.text(), /Too many requests/);
+  // The status page and /usage are not subscription fetches.
+  assert.equal((await request(e)).status, 200);
+  assert.equal((await request(e, '/usage')).status, 200);
+});
+
+test('Turnstile: skipped when unset, enforced when keys are set', async () => {
+  const e = env({ NODES: 'www.visa.com.sg:80#SG' });
+  // No keys: the /buy form has no widget and orders go through.
+  const noKeys = await (await publicRequest(e, '/buy?plan=0&country=SG')).text();
+  assert.ok(!noKeys.includes('cf-turnstile'), 'no widget without a site key');
+  assert.equal((await publicRequest(e, '/buy/order', formPost({ plan: '0', country: 'SG' }))).status, 303);
+  // Keys set: the widget appears.
+  const withKeys = env({ NODES: 'www.visa.com.sg:80#SG', TURNSTILE_SITE_KEY: 'site-key', TURNSTILE_SECRET_KEY: 'secret-key' });
+  const widget = await (await publicRequest(withKeys, '/buy?plan=0&country=SG')).text();
+  assert.ok(widget.includes('cf-turnstile') && widget.includes('site-key'));
+  assert.match(widget, /challenges\.cloudflare\.com/);
+  // Without a token the order is rejected.
+  const noToken = await publicRequest(withKeys, '/buy/order', formPost({ plan: '0', country: 'SG' }));
+  assert.equal(noToken.status, 400);
+  assert.match(await noToken.text(), /verification/i);
+  // Mock the siteverify endpoint: success then failure.
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url) => {
+      assert.ok(String(url).includes('challenges.cloudflare.com/turnstile'));
+      return new Response(JSON.stringify({ success: true }), { headers: { 'Content-Type': 'application/json' } });
+    };
+    const ok = await publicRequest(withKeys, '/buy/order', formPost({ plan: '0', country: 'SG', 'cf-turnstile-response': 'tok123' }));
+    assert.equal(ok.status, 303);
+    globalThis.fetch = async () => new Response(JSON.stringify({ success: false }), { headers: { 'Content-Type': 'application/json' } });
+    const bad = await publicRequest(withKeys, '/buy/order', formPost({ plan: '0', country: 'SG', 'cf-turnstile-response': 'tokbad' }));
+    assert.equal(bad.status, 400);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('usage-spike flag: fast burn is flagged in admin, steady use is not', async () => {
+  const e = env();
+  addUser(e, USER1, { totalGb: 1, days: 30 });
+  addUser(e, USER2, { totalGb: 1, days: 30 });
+  // USER1 burns 60% quickly: a mark at 0, now at 60%.
+  await mod.recordUsageMark(e.D1, USER1, 0);
+  e.D1.sqlite.prepare('UPDATE users SET used_bytes=? WHERE uuid=?').run(0.6 * 1024 ** 3, USER1);
+  // USER2 burns slowly: a mark at 40%, now at 45% (5% in the window).
+  await mod.recordUsageMark(e.D1, USER2, 0.4 * 1024 ** 3);
+  e.D1.sqlite.prepare('UPDATE users SET used_bytes=? WHERE uuid=?').run(0.45 * 1024 ** 3, USER2);
+  const list = await (await request(e, '/admin/users')).text();
+  assert.ok(list.includes('用量激增'), 'fast burner is flagged');
+  const rows = list.split('<tr>').slice(1);
+  const row1 = rows.find(r => r.includes(USER1.slice(0, 8)));
+  const row2 = rows.find(r => r.includes(USER2.slice(0, 8)));
+  assert.ok(row1 && row1.includes('用量激增'));
+  assert.ok(row2 && !row2.includes('用量激增'), 'slow burner is not flagged');
+});
+
+test('IP/region binding: first country recorded, a country change is flagged', async () => {
+  const e = env();
+  addUser(e, USER1, { totalGb: 1 });
+  // First sighting from CN.
+  const first = await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty', { headers: { 'CF-Connecting-IP': '1.2.3.4', 'CF-IPCountry': 'CN' } }), e, context());
+  assert.equal(first.status, 200);
+  let meta = e.D1.sqlite.prepare('SELECT * FROM user_meta WHERE uuid=?').get(USER1);
+  assert.equal(meta.first_ip, '1.2.3.4');
+  assert.equal(meta.first_country, 'CN');
+  assert.equal(meta.last_country, 'CN');
+  let list = await (await request(e, '/admin/users')).text();
+  assert.ok(!list.includes('IP/地区变化'), 'same country is not flagged');
+  // Same country, different IP: last moves, still not flagged.
+  await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty', { headers: { 'CF-Connecting-IP': '5.6.7.8', 'CF-IPCountry': 'CN' } }), e, context());
+  meta = e.D1.sqlite.prepare('SELECT * FROM user_meta WHERE uuid=?').get(USER1);
+  assert.equal(meta.first_ip, '1.2.3.4', 'first IP never moves');
+  assert.equal(meta.last_ip, '5.6.7.8');
+  list = await (await request(e, '/admin/users')).text();
+  assert.ok(!list.includes('IP/地区变化'));
+  // Country change: flagged.
+  await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty', { headers: { 'CF-Connecting-IP': '9.9.9.9', 'CF-IPCountry': 'US' } }), e, context());
+  list = await (await request(e, '/admin/users')).text();
+  assert.ok(list.includes('IP/地区变化'), 'country change is flagged');
+  assert.ok(list.includes('CN→US'));
+});
+
+test('audit log: admin actions and security events are recorded and listed', async () => {
+  const e = env({ NODES: 'www.visa.com.sg:80#SG' });
+  // Approve + reject write audit rows.
+  const created = await publicRequest(e, '/buy/order', formPost({ plan: '0', country: 'SG' }));
+  const orderId = created.headers.get('Location').slice('/order/'.length);
+  await request(e, '/admin/orders', formPost({ action: 'approve', id: orderId }));
+  const second = await publicRequest(e, '/buy/order', formPost({ plan: '0', country: 'SG' }));
+  const secondId = second.headers.get('Location').slice('/order/'.length);
+  await request(e, '/admin/orders', formPost({ action: 'reject', id: secondId }));
+  // A bad UUID guess is logged (once per IP per hour).
+  assert.equal((await worker.fetch(new Request('https://worker.example/55555555-5555-4555-8555-555555555555/usage'), e, context())).status, 404);
+  const kinds = e.D1.sqlite.prepare('SELECT kind FROM audit_log ORDER BY id').all().map(r => r.kind);
+  assert.ok(kinds.includes('approve'), 'approve logged: ' + kinds);
+  assert.ok(kinds.includes('reject'), 'reject logged');
+  assert.ok(kinds.includes('bad_uuid'), 'bad UUID logged');
+  const audit = await (await request(e, '/admin/audit')).text();
+  assert.ok(audit.includes('approve') && audit.includes('reject') && audit.includes('bad_uuid'));
+  assert.ok(!audit.includes('55555555-5555-4555-8555-555555555555'), 'full UUID never shown in the audit list');
+});
+
+test('buyer self-service rotation: works once, then limited; owner cannot', async () => {
+  const e = env({ ROTATE_INTERVAL_DAYS: '30' });
+  addUser(e, USER1, { totalGb: 1 });
+  // The status page offers rotation to buyers.
+  const page = await (await worker.fetch(new Request('https://worker.example/' + USER1), e, context())).text();
+  assert.ok(page.includes('轮换我的 UUID'), 'buyer status page offers rotation');
+  const ownerPage = await (await request(e)).text();
+  assert.ok(!ownerPage.includes('轮换我的 UUID'), 'owner page has no rotation form');
+  // Rotate once.
+  const res = await worker.fetch(new Request('https://worker.example/' + USER1 + '/rotate', formPost({})), e, context());
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  const m = html.match(/value="([0-9a-f-]{36})"/);
+  assert.ok(m, 'new UUID shown');
+  const next = m[1];
+  assert.notEqual(next, USER1);
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty'), e, context())).status, 404, 'old UUID void');
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + next + '/ty'), e, context())).status, 200, 'new UUID works');
+  // A second rotation within 30 days is refused.
+  const again = await worker.fetch(new Request('https://worker.example/' + next + '/rotate', formPost({})), e, context());
+  assert.equal(again.status, 429);
+  assert.match(await again.text(), /once per 30 days/);
+  // The owner UUID cannot rotate here.
+  const owner = await worker.fetch(new Request('https://worker.example/' + UUID + '/rotate', formPost({})), e, context());
+  assert.equal(owner.status, 403);
+  // The rotation is in the audit log.
+  const log = e.D1.sqlite.prepare("SELECT * FROM audit_log WHERE kind='self_rotate'").all();
+  assert.equal(log.length, 1);
+});
+
+test('admin disable/enable: a disabled buyer is blocked, re-enable restores them', async () => {
+  const e = env();
+  addUser(e, USER1, { totalGb: 1 });
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty'), e, context())).status, 200);
+  const off = await request(e, '/admin/users', formPost({ action: 'disable', prefix: USER1.slice(0, 12) }));
+  assert.equal(off.status, 303);
+  assert.equal(e.D1.sqlite.prepare('SELECT status FROM users WHERE uuid=?').get(USER1).status, 'disabled');
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty'), e, context())).status, 403);
+  const on = await request(e, '/admin/users', formPost({ action: 'enable', prefix: USER1.slice(0, 12) }));
+  assert.equal(on.status, 303);
+  assert.equal(e.D1.sqlite.prepare('SELECT status FROM users WHERE uuid=?').get(USER1).status, 'active');
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty'), e, context())).status, 200);
+  const kinds = e.D1.sqlite.prepare('SELECT kind FROM audit_log ORDER BY id').all().map(r => r.kind);
+  assert.ok(kinds.includes('disable') && kinds.includes('enable'));
 });
