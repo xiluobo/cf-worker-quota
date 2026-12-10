@@ -552,12 +552,20 @@ async function handleRequest(request, env, ctx) {
     return openTunnel(request, cfg, database(env), ctx);
   }
   if (parts.length < 2 || !UUID_RE.test(parts[1])) return response('Not found', 404);
-  // QR images render without D1: a QR is just an encoding of a subscription
-  // URL, and the status page links to them lazily, so the page stays cheap.
-  // The target is validated against the full node list; the link itself is
-  // validated when fetched. The UUID comes from the path, so a buyer's QR
-  // encodes their own UUID.
-  if (kind === 'qr' && parts.length === 4) return qrResponse(cfg, url, parts[3], parts[1].toLowerCase());
+  // QR images: the owner UUID is in env, so the owner's QR never needs D1
+  // (the status page links to QR images lazily and they must render even
+  // when D1 is down or its tables are missing). A buyer UUID must resolve
+  // in D1; without D1, or for an unknown UUID, fail closed with 404.
+  if (kind === 'qr' && parts.length === 4) {
+    const uuid = parts[1].toLowerCase();
+    if (equalUUID(uuid, cfg.uuid)) return qrResponse(cfg, url, parts[3], uuid);
+    let account;
+    try {
+      account = await resolveAccount(database(env), cfg, uuid);
+    } catch { return response('Not found', 404); }
+    if (!account) return response('Not found', 404);
+    return qrResponse(effectiveConfig(cfg, account), url, parts[3], uuid);
+  }
   const db = database(env);
   let account;
   try { account = await resolveAccount(db, cfg, parts[1].toLowerCase()); } catch (error) { throw storageError(error); }
