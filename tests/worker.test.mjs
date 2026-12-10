@@ -34,7 +34,7 @@ async function request(e, suffix = '', options = {}) {
   return worker.fetch(new Request('https://worker.example/' + (e.UUID || UUID) + suffix, options), e, context());
 }
 
-test('single-node subscriptions n1-n13 use plain country-flag names', async () => {
+test('single-node subscriptions n1-n13 carry remaining traffic and expiry in names', async () => {
   assert.equal(mod.parseSingleNode('n1'), 0);
   assert.equal(mod.parseSingleNode('n13'), 12);
   assert.equal(mod.parseSingleNode('n0'), -1);
@@ -43,6 +43,7 @@ test('single-node subscriptions n1-n13 use plain country-flag names', async () =
   assert.equal(mod.parseSingleNode(''), -1);
   const usage = { used: 0, total: 100 * 1024 ** 3, remaining: 100 * 1024 ** 3, expires: Date.parse('2026-12-31T23:59:59.999Z') };
   assert.equal(mod.displayName({ name: '美国🇺🇸-1' }), '美国🇺🇸-1');
+  assert.equal(mod.displayName({ name: '美国🇺🇸-1' }, usage), '美国🇺🇸-1 | 剩100.00G | 2026-12-31');
   const e = env();
   for (const [suffix, index] of [['/n1', 1], ['/n13', 13]]) {
     const res = await request(e, suffix);
@@ -50,7 +51,7 @@ test('single-node subscriptions n1-n13 use plain country-flag names', async () =
     const links = Buffer.from(await res.text(), 'base64').toString('utf8').split('\n');
     assert.equal(links.length, 1, suffix);
     const name = decodeURIComponent(new URL(links[0]).hash.slice(1));
-    assert.equal(name, '美国🇺🇸-' + index);
+    assert.equal(name, '美国🇺🇸-' + index + ' | 剩1.00G | 2099-12-31');
   }
   assert.equal((await request(e, '/n0')).status, 404);
   assert.equal((await request(e, '/n14')).status, 404);
@@ -86,7 +87,7 @@ test('NODES parses a configurable node list with per-country names', async () =>
   const res = await request(e, '/n2');
   assert.equal(res.status, 200);
   const links = Buffer.from(await res.text(), 'base64').toString('utf8').split('\n');
-  assert.equal(decodeURIComponent(new URL(links[0]).hash.slice(1)), '台湾🇹🇼-1');
+  assert.equal(decodeURIComponent(new URL(links[0]).hash.slice(1)), '台湾🇹🇼-1 | 剩1.00G | 2099-12-31');
   assert.equal((await request(e, '/n3')).status, 404);
 });
 
@@ -126,7 +127,7 @@ test('all six subscriptions generate correct node counts and usage metadata', as
       const links = Buffer.from(text, 'base64').toString('utf8').split('\n');
       assert.equal(links.length, count);
       const name = decodeURIComponent(new URL(links[0]).hash.slice(1));
-      assert.equal(name, '美国🇺🇸-' + (kind.startsWith('p') ? 8 : 1));
+      assert.equal(name, '美国🇺🇸-' + (kind.startsWith('p') ? 8 : 1) + ' | 剩1.00G | 2099-12-31');
     } else if (kind.endsWith('cl')) {
       const cfg = JSON.parse(text); assert.equal(cfg.proxies.length, count); assert.equal(cfg['allow-lan'], false);
       assert.equal(cfg.dns.enable, true, 'Clash config carries a DNS section');
