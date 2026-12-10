@@ -207,7 +207,7 @@ export function readConfig(env) {
   return Object.freeze({
     uuid, total, expires: expiryMs(env.EXPIRE_DATE), country, countryCode: info.code, tlsOnly,
     plans: parsePlans(env.PLANS), payQrUrl: parsePayQrUrl(env.PAY_QR_URL),
-    proxy: parseEndpoint(env.proxyip),
+    proxies: [parseEndpoint(env.proxyip), parseEndpoint(env.proxyip_backup)].filter(Boolean),
     cdnip: validHost(env.cdnip || 'www.visa.com.sg'),
     // Security settings. Every one degrades gracefully when unset: the
     // defaults keep current behaviour (admin by UUID only, no Turnstile,
@@ -1394,8 +1394,15 @@ function openTunnel(request, cfg, db, ctx) {
   async function startTCP() {
     try { await openSocket(destination.host, destination.port); }
     catch (error) {
-      if (stopped || !cfg.proxy) throw error;
-      await openSocket(cfg.proxy.hostname, cfg.proxy.port);
+      if (stopped || !cfg.proxies.length) throw error;
+      let lastError = error;
+      let connected = false;
+      for (const p of cfg.proxies) {
+        if (stopped) throw lastError;
+        try { await openSocket(p.hostname, p.port); connected = true; break; }
+        catch (e) { lastError = e; }
+      }
+      if (!connected) throw lastError;
     }
     writer = socket.writable.getWriter();
     const pump = (async () => {

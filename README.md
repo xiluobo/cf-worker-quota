@@ -45,6 +45,7 @@ After publishing, open `https://<your-domain>/<your-UUID>` on the Worker's real 
 | `TOTAL_TRAFFIC` | No | Total quota in GiB (1024³ bytes); default `100`; decimals allowed, `0` disables the service. |
 | `EXPIRE_DATE` | No | Default `2027-12-31`; a bare date means that day **UTC 23:59:59.999**. ISO timestamps with a timezone are also accepted, e.g. `2027-12-31T23:59:59+08:00`. |
 | `proxyip` | No | Fallback TCP address, e.g. `example.com:443` or `[2001:db8::1]:443`. |
+| `proxyip_backup` | No | Second fallback TCP address, tried after `proxyip` fails. |
 | `cdnip` | No | Single-node entry on the status page; defaults to the original script's `www.visa.com.sg`. |
 | `ip1`…`ip13` | No | Entry address per node slot; original script defaults are kept. Use a domain or IP you have verified. |
 | `pt1`…`pt13` | No | Port per node slot. TLS is bound to the slot (1–7 non-TLS, 8–13 TLS); changing a port does not change its TLS type. |
