@@ -190,8 +190,8 @@ test('missing/broken D1 fails closed; expired usage remains inspectable', async 
 });
 
 test('QR route serves SVG without D1', async () => {
-  // A QR is just an encoding of a subscription URL; it must not need D1,
-  // so the status page can link to QR images even when D1 is down.
+  // The owner UUID is in env, so the owner's QR never needs D1 — the status
+  // page links to QR images lazily and they must render even when D1 is down.
   // (request() already prefixes the UUID, so the suffix is just the route.)
   const res = await request(env({ D1: null }), '/qr/ty');
   assert.equal(res.status, 200);
@@ -199,6 +199,11 @@ test('QR route serves SVG without D1', async () => {
   assert.match(await res.text(), /<svg/);
   const bad = await request(env({ D1: null }), '/qr/n99');
   assert.equal(bad.status, 404);
+  // A non-owner UUID must resolve in D1; without D1 an unknown UUID is 404.
+  // (Build the Request directly: request() uses e.UUID as the path prefix,
+  // so it cannot address a UUID different from the env owner UUID.)
+  const unknown = await worker.fetch(new Request('https://worker.example/' + UUID2 + '/qr/ty'), env({ D1: null }), context());
+  assert.equal(unknown.status, 404);
 });
 
 test('atomic SQL enforces concurrent quota and preserves old traffic', async () => {
