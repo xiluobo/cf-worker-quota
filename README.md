@@ -1,120 +1,110 @@
-# cf-worker-quota 改进版
+# cf-worker-quota
 
-本版基于你提供的 Worker 源码重构。保留 VLESS over WebSocket、13 组节点、六种订阅、国家标签、D1 历史流量；补全流量上限及到期控制。部署入口为 `worker.js`（测试覆盖的计费版），源码为单文件，可粘贴到 Cloudflare Worker 编辑器。桌面版源码位于 `reference/desktop-version.js`，仅供对照参考，不参与部署。
+[中文](README.zh-CN.md) | English
 
-## 部署到现有 Worker
+A Cloudflare Worker VLESS-over-WebSocket proxy with **strict D1-based traffic quota** and **expiry control**. It keeps 13 node slots, six subscription formats, country labels and D1 traffic history, and adds a hard traffic cap and an expiry date. The deploy entry is `worker.js` — a single file, covered by tests, that can be pasted into the Cloudflare Worker editor. The desktop source in `reference/desktop-version.js` is for reference only and is not deployed.
 
-1. 先保存原 Worker 代码、环境变量及 D1 备份，以便回退。
-2. 在现有 Worker 设置中确认数据库绑定名称为 **D1**，并指向原来的数据库。
-3. 在该 D1 数据库控制台执行 `schema.sql`。它只在表不存在时建表，**不会清空或重置已有记录**。已有原版 `traffic` 表可直接沿用。
-4. 设置下面的环境变量。必须将原来的 UUID 配置为 **UUID 密钥**；新源码没有硬编码账号。UUID 请使用小写并与原 `traffic.uuid` 记录一致，避免形成新的计费记录。
-5. 用 `worker.js` 替换原代码，兼容性日期设为 `2026-09-30`。此 Worker 无第三方运行时依赖，不需要上传测试或安装包。
+## Features
 
-## 首次部署
+- **VLESS over WebSocket** proxy, single-UUID model, no hardcoded accounts.
+- **Strict quota**: every payload chunk (up to 64 KiB) is charged with one atomic D1 conditional write, so concurrent connections can never push usage past the cap. First-packet payload, uploads, downloads and DNS queries/responses are counted; protocol overhead (VLESS, WebSocket, TLS, DNS length prefixes) is not.
+- **Expiry control**: new connections are refused after the expiry date; existing connections are closed by a timer and a pre-forward check.
+- **13 nodes** (`ip1`…`ip13` / `pt1`…`pt13`), slots 1–7 non-TLS, 8–13 TLS; country-label node names (e.g. `美国🇺🇸-1`). Remaining traffic is not written into node names — it appears on the status page and in the subscription `Profile-Title` (`Country | remaining xx.xxG | expiry date`).
+- **Six subscription formats**: generic Base64 (all nodes / TLS-only), Clash Meta / Mihomo (all / TLS-only), Sing-box (all / TLS-only), plus per-node subscriptions and lazily loaded SVG QR codes.
+- **Usage endpoint** (`/UUID/usage`) returning usage JSON, and `Subscription-Userinfo` on subscription responses.
+- **Hardened errors**: the entry `fetch` never ends in Cloudflare Error 1101. Missing UUID, missing D1 binding or a missing `traffic` table produce clear 4xx/5xx plain-text messages; unexpected errors are logged to Workers Logs (UUID redacted).
+- **No external JS/CSS** on the status page; dynamic text is escaped, with CSP, no-embed, no-cache and no-referrer headers. Unknown paths return 404 and `request.cf` is never exposed.
 
-如果 `cf-worker-quota` 这个 Worker 还不存在（例如新账号或刚删掉重建），部署脚本读不到现有设置时会直接报错并告诉你缺什么。两种办法：
+## Quick start
 
-1. 先在控制台手动建好 Worker：绑定一个 D1 数据库（绑定名 `D1`）、设置 `UUID` 变量，再跑工作流，脚本会沿用已有绑定。
-2. 或者在仓库 Actions variables 里加一个 `D1_DATABASE_ID`（填 D1 数据库的 ID），工作流会用它生成首 deploy 配置；首 deploy 成功后，务必在 Worker 控制台补上 `UUID` 变量，否则无法提供服务。
-6. 发布后，用 Worker 的实际服务域名访问 `https://你的域名/你的UUID`。Cloudflare 管理控制台的 `dash.cloudflare.com` 地址不是订阅地址。
-7. 更新客户端订阅，并先用小流量连接检查计费、DNS 和到期控制。
+### Deploy to an existing Worker
 
-此交付没有修改或发布线上 Worker。真实出口连通性、Cloudflare 套餐限制及你的客户端版本仍需部署后验证。
+1. Back up the existing Worker code, variables and D1 database first.
+2. In the Worker settings, confirm the D1 binding is named **`D1`** and points at the existing database.
+3. Run `schema.sql` in that D1 database console. It only creates tables if they do not exist — it **never clears or resets existing records**. An existing `traffic` table is reused as-is.
+4. Set the environment variables below. The original UUID must be configured as the **`UUID`** secret; use lowercase and keep it identical to the `traffic.uuid` record, or a new billing record is created.
+5. Replace the Worker code with `worker.js` and set the compatibility date to `2026-09-30`. No third-party runtime dependencies.
 
-## 环境变量
+### First deploy
 
-| 名称 | 必填 | 含义 / 默认值 |
+If the `cf-worker-quota` Worker does not exist yet, the deploy script cannot read existing settings and fails with a message saying what is missing. Either:
+
+1. Create the Worker manually in the console first — bind a D1 database (binding name `D1`) and set the `UUID` variable — then run the workflow, which reuses the existing bindings; or
+2. Add an Actions variable `D1_DATABASE_ID` (the D1 database ID) and the workflow generates a first-deploy config from it. After the first deploy, add the `UUID` variable in the Worker console or the Worker cannot serve traffic.
+
+After publishing, open `https://<your-domain>/<your-UUID>` on the Worker's real service domain (the `dash.cloudflare.com` address is not a subscription address), update client subscriptions, and verify billing, DNS and expiry control with a small amount of traffic first.
+
+## Environment variables
+
+| Name | Required | Meaning / default |
 |---|---|---|
-| `UUID` | 是 | 单个 UUID v4；也兼容原来的小写变量名 `uuid`。两者同时存在时 `uuid` 优先。建议使用密钥类型。 |
-| `D1` | 是 | 原 D1 数据库绑定；缺失或异常时拒绝代理请求，不会无计费放行。 |
-| `COUNTRY` | 否 | 国家代码、中文名、国旗或组合，默认 `US`；只是显示标签，不选择出口地区。 |
-| `TOTAL_TRAFFIC` | 否 | 总额度，单位 GiB（1024³ 字节），默认 `100`；允许小数，`0` 表示停用。 |
-| `EXPIRE_DATE` | 否 | 默认 `2026-12-31`；纯日期表示该日 **UTC 23:59:59.999**。也支持带时区的 ISO 时间，如 `2026-12-31T23:59:59+08:00`。 |
-| `proxyip` | 否 | 备用 TCP 地址，如 `example.com:443` 或 `[2001:db8::1]:443`。 |
-| `cdnip` | 否 | 展示页单节点入口，默认沿用原脚本的 `www.visa.com.sg`。 |
-| `ip1`…`ip13` | 否 | 各节点入口地址，沿用原脚本默认值；可以使用你验证过的域名或 IP。 |
-| `pt1`…`pt13` | 否 | 对应端口。TLS 与节点槽位绑定：1–7 非 TLS，8–13 TLS；修改端口不会自动改变 TLS 类型。 |
-| `TLS_ONLY` | 否 | `true` 时所有订阅仅生成 TLS 节点；默认 `false` 以保留原来的全部节点订阅。 |
+| `UUID` | Yes | A single UUID v4; the lowercase `uuid` name is also accepted and takes precedence when both exist. Use the secret type. |
+| `D1` | Yes | D1 database binding. If it is missing or unhealthy, proxy requests are refused — never served without billing. |
+| `COUNTRY` | No | Country code, Chinese name, flag, or a combination; default `US`. Display label only, it does not select the exit region. |
+| `TOTAL_TRAFFIC` | No | Total quota in GiB (1024³ bytes); default `100`; decimals allowed, `0` disables the service. |
+| `EXPIRE_DATE` | No | Default `2026-12-31`; a bare date means that day **UTC 23:59:59.999**. ISO timestamps with a timezone are also accepted, e.g. `2026-12-31T23:59:59+08:00`. |
+| `proxyip` | No | Fallback TCP address, e.g. `example.com:443` or `[2001:db8::1]:443`. |
+| `cdnip` | No | Single-node entry on the status page; defaults to the original script's `www.visa.com.sg`. |
+| `ip1`…`ip13` | No | Entry address per node slot; original script defaults are kept. Use a domain or IP you have verified. |
+| `pt1`…`pt13` | No | Port per node slot. TLS is bound to the slot (1–7 non-TLS, 8–13 TLS); changing a port does not change its TLS type. |
+| `TLS_ONLY` | No | `true` makes all subscriptions TLS-only; default `false` keeps all node subscriptions. |
 
-默认入口仅沿用原配置，未测速或保证可达。不要把国家标签当成出口地区证据。
+Default entries are carried over from the original configuration and are not speed-tested or guaranteed reachable. Do not treat a country label as evidence of the exit region.
 
-## 功能及访问路径
+## Access paths
 
-| 路径 | 功能 |
+| Path | Function |
 |---|---|
-| `/UUID` | 节点与订阅展示页，显示额度、剩余流量、到期时间、状态；一键复制 |
-| `/UUID/ty` | 通用 Base64 订阅，全部节点 |
-| `/UUID/pty` | 通用 Base64 订阅，仅 TLS |
-| `/UUID/cl` | Clash Meta / Mihomo 配置，全部节点 |
-| `/UUID/pcl` | Clash Meta / Mihomo 配置，仅 TLS |
-| `/UUID/sb` | Sing-box 配置，全部节点 |
-| `/UUID/psb` | Sing-box 配置，仅 TLS |
-| `/UUID/usage` | 使用量 JSON，字节总量与到期状态 |
-| `/UUID/n1`…`/UUID/n13` | 单节点订阅（Base64 单条 VLESS 链接），n 后数字对应 13 个节点序号 |
-| `/UUID/qr/<ty\|cl\|sb\|pty\|pcl\|psb\|n1…n13>` | 对应订阅链接的二维码（SVG），展示页按需懒加载，不访问 D1 |
-| `/` 或 `/ws` + WebSocket Upgrade | 代理连接入口，使用协议内 UUID 验证；原 `/?ed=2560` 路径继续支持 |
+| `/UUID` | Node and subscription status page: quota, remaining traffic, expiry, status; one-click copy |
+| `/UUID/ty` | Generic Base64 subscription, all nodes |
+| `/UUID/pty` | Generic Base64 subscription, TLS-only |
+| `/UUID/cl` | Clash Meta / Mihomo config, all nodes |
+| `/UUID/pcl` | Clash Meta / Mihomo config, TLS-only |
+| `/UUID/sb` | Sing-box config, all nodes |
+| `/UUID/psb` | Sing-box config, TLS-only |
+| `/UUID/usage` | Usage JSON: total bytes and expiry status |
+| `/UUID/n1`…`/UUID/n13` | Per-node subscription (Base64 single VLESS link) |
+| `/UUID/qr/<ty\|cl\|sb\|pty\|pcl\|psb\|n1…n13>` | SVG QR code for the matching subscription link; lazily loaded, no D1 access |
+| `/` or `/ws` + WebSocket Upgrade | Proxy entry, UUID verified inside the protocol; the legacy `/?ed=2560` path still works |
 
-节点名称是国家标签加序号（例如 `美国🇺🇸-1`），不把剩余流量写进节点名，避免订阅名过期。剩余流量和到期日在展示页，以及订阅响应的 `Profile-Title`（格式 `国家 | 剩xx.xxG | 到期日`）。展示页的「单节点订阅」区列出全部 13 个节点各自的订阅链接和节点直链。
+Subscription links contain connection credentials — share them only with people allowed to use the node. Clash configs are JSON (valid YAML too) with auto-select, load-balance, manual select and direct routing for domestic traffic. Sing-box output targets the 1.12+ config format (new DNS server format and routing actions); old DNS/FakeIP and legacy inbound sniff fields are removed. Verify the generated configs by importing them into your client; auto speed tests generate real proxy traffic.
 
-普通根路径和未知路径返回 404，不再公开 `request.cf`。订阅链接包含连接凭据，请仅分享给允许使用该节点的人。
+## Quota and billing model
 
-Clash 配置使用 JSON 表达（JSON 也是合法 YAML），保留自动选择、负载均衡、手动选择及国内直连。Sing-box 使用新 DNS 服务器格式及路由动作，面向 1.12+ 配置格式；原来的旧 DNS/FakeIP、旧入站 sniff 字段已移除。不同客户端集成版本可能有差异，应在客户端导入验证。自动测速会产生真实代理流量。
+- The original `traffic(uuid, used_bytes, updated_at)` table is kept, inheriting existing `used_bytes`.
+- Billing counts **authorized forwarded payload**. Bytes are charged to the database before they are written to the network, so data lost to a failed write, a dropped client or an expiry may still be counted; there is no automatic retry or refund, to avoid double-charging or exceeding the cap.
+- When the remaining quota cannot fit the next full chunk, the connection is closed instead of sending a partial chunk.
+- A missing database, uninitialized table, database failure or invalid configuration refuses service; error details and keys are never returned to the client.
+- Traffic is charged continuously, not only when a connection closes, so long-lived connections keep deducting.
 
-## 故障排查（Error 1101 / 503）
+### Performance limits
 
-- 入口 `fetch` 捕获所有异常，不会再以 Cloudflare **Error 1101** 结束；配置或存储问题会返回 4xx/5xx 纯文本说明，例如：
-  - `Configure one valid UUID v4 in UUID` → 在 Worker 设置中添加 `UUID`（或 `uuid`）变量/密钥；
-  - `D1 binding required ...` → 绑定名为 `D1` 的 D1 数据库；
-  - `D1 table "traffic" is missing; run schema.sql ...` → 在该数据库控制台执行 `schema.sql`；
-  - `Invalid EXPIRE_DATE` / `Invalid TOTAL_TRAFFIC` 等 → 修正对应变量。
-- 未预期的错误会以 JSON（含 stack，不含 UUID）写入 Workers Logs；部署脚本已开启 `observability`。也可用 `npx wrangler tail cf-worker-quota` 实时查看。
-- 如果仍看到 1101：说明访问的不是本仓库最新部署（例如控制台手动粘贴的旧代码、另一个账号下的同名 Worker，或自定义域名路由指向了别的 Worker）。工作流在 `CLOUDFLARE_ACCOUNT_ID` 缺失或不是 32 位账号 ID 时会直接失败，不再回退到写死的账号，避免把新代码部署到别的账号、而你访问的 Worker 仍是旧代码。
-- 兼容性日期 ≥ 2026-03-17 时，Workers 默认把 WebSocket 二进制帧作为 `Blob` 交付；本 Worker 已在 `accept()` 前设置 `binaryType = 'arraybuffer'` 并兼容 `Blob`，否则代理连接会被立即以 1003 关闭。
+This is a **strict-billing D1 design**: every payload chunk (up to 64 KiB) costs one D1 operation, and small frames, concurrent connections and auto speed tests add queries. It costs more database operations and latency than the original write-once-on-close design and is bounded by Worker subrequest and D1 limits — do **not** treat it as an unlimited-traffic or high-throughput setup. Verify with small traffic first. For high-throughput use, manage quota and connections centrally with Durable Objects rather than lowering the charging frequency and still claiming a strict cap.
 
-## 配额与计费口径
+## Troubleshooting (Error 1101 / 503)
 
-- 保留原表 `traffic(uuid, used_bytes, updated_at)`，继承已有 `used_bytes`。
-- 每个上传或下载数据块在转发前执行一次 D1 条件写入；多个连接使用同一额度时，SQL 原子条件阻止累计值超过上限。
-- 首包 TCP 有效载荷、后续上传、下载、DNS 查询与响应均计入。VLESS、WebSocket、TLS 和 DNS 长度前缀等协议开销不计入。
-- 额度不足以容纳下一个完整数据块时，直接关闭连接；即使还剩少量字节，也不会发送半个块。
-- 计费含义是 **已授权转发的有效载荷**，不是客户端最终确认收到的字节。数据库扣费后若网络写入失败、客户端断开、到期或数据库响应丢失，可能计入最终未送达的数据；不做不安全的自动重试或退款，避免重复写入或突破额度。
-- 数据库缺失、表未初始化、数据库故障、无效配置都会拒绝服务；错误细节和密钥不返回给客户端。
-- 不再依赖连接关闭后才保存流量，因此长连接也持续扣减。
-- 到期会拒绝新连接，并通过定时器及每次转发前检查关闭已有连接。修改环境变量后，已建立的旧连接仍使用建连时的配置，断开重连后才应用新配置。
-- 订阅响应提供 `Subscription-Userinfo`，客户端是否显示取决于其实现。旧表没有上传/下载拆分，因此将合计放在 `download`、`upload=0`；不应把它解读为纯下载流量。
+- `Configure one valid UUID v4 in UUID` → add the `UUID` (or `uuid`) variable/secret.
+- `D1 binding required ...` → bind a D1 database named `D1`.
+- `D1 table "traffic" is missing; run schema.sql ...` → run `schema.sql` in that database console.
+- `Invalid EXPIRE_DATE` / `Invalid TOTAL_TRAFFIC` → fix the variable.
+- If you still see 1101, you are hitting a different deployment than this repo's latest code (e.g. an older copy pasted in the console, a same-named Worker under another account, or a custom-domain route pointing elsewhere). The workflow fails when `CLOUDFLARE_ACCOUNT_ID` is missing or is not a 32-character account ID, instead of falling back to a hardcoded account.
 
-### 性能边界
+WebSocket binary frames: with compatibility dates ≥ 2026-03-17, Workers deliver WebSocket binary frames as `Blob`; this Worker sets `binaryType = 'arraybuffer'` before `accept()` and also accepts `Blob` frames, or tunnels would close immediately with 1003.
 
-这是一版优先保障配额一致性的 **D1 严格计费方案**。每个有效载荷块（最多 64 KiB）都会产生一次 D1 操作；小帧、并发连接和自动测速也会增加查询次数。相比原版断开后写一次，它会增加数据库开销与延迟，受 Worker 子请求和 D1 额度限制，**不能将它视为无限流量或高吞吐方案**。适合先以小流量验证；高吞吐场景应进一步使用 Durable Objects 统一管理额度和连接，而不是降低扣费频率后宣称仍可严格限额。
+## GitHub Actions deploy
 
-## 连接与兼容性改动
+`.github/workflows/deploy.yml` runs on pushes to `main` and on manual trigger. Configure in the repository:
 
-- 配置全部按请求隔离，消除模块级用户、D1、ProxyIP 等变量串用。
-- 支持分片 VLESS 头、分片 DNS 数据报、WebSocket early data；明确拒绝非二进制帧及不支持的命令。
-- UDP 仅支持 DNS 53；生成的客户端配置不提供通用 UDP 代理。
-- 首次 TCP 建连失败时可尝试配置的 ProxyIP；**不会因为暂无下行数据而重放已经发出的应用请求**，避免重复提交。
-- 移除 URL 中任意 `/pyip=` 覆盖，备用地址统一由环境变量管理。
-- 移除原版 IPv4 到 `sslip.io` 域名的隐式改写，直接传递目标地址给 sockets API。Cloudflare 平台不允许的目标仍会被平台拒绝。
-- 上行排队上限 2 MiB；单次建连和 DoH 请求超时 10 秒；连接空闲 120 秒后关闭。
-- 界面无外部 JS/CSS 依赖，转义动态文本，添加 CSP、防嵌入、禁缓存和不发送 Referer 的响应头。
-- 保留单 UUID 模型，没有添加充值、后台账号、多用户套餐或公网管理接口。
+- Actions secret `CLOUDFLARE_API_TOKEN`, scoped to the target account, with Workers Scripts Edit and D1 Edit permissions. Without it the workflow stops at the prepare-deploy stage.
+- Actions variable `CLOUDFLARE_ACCOUNT_ID`, the 32-character ID of the account you actually use.
+- Actions variable (first deploy only) `D1_DATABASE_ID` — see "First deploy" above.
+- The existing Worker must already be bound to `D1` and have the original `UUID` (or `uuid`) set, unless using the `D1_DATABASE_ID` first-deploy route.
 
-## GitHub Actions 部署准备
+The workflow reads the existing Worker settings, generates an uncommitted `.deploy/wrangler.jsonc`, and aborts on any unknown binding to avoid accidentally removing resource bindings. It keeps the database ID and console variables and never creates a replacement database. It then runs tests, a type check, a dry run, a non-destructive schema migration and the deploy. A successful deploy still needs client-side acceptance on the real service domain.
 
-已提供 `.github/workflows/deploy.yml`，支持 main 分支推送后自动执行，也支持手动触发。实际结果以 GitHub Actions 为准。
+## Local verification
 
-在目标仓库配置：
-
-- Actions secret：`CLOUDFLARE_API_TOKEN`，限定到目标账号，具备 Workers Scripts 编辑和 D1 编辑权限。**这个 secret 缺失是之前三次运行失败的直接原因**，没它工作流会在准备部署阶段就中止。
-- Actions variable：`CLOUDFLARE_ACCOUNT_ID`，填写用户实际访问的那个账号的 32 位 ID。未设置时工作流会失败，不会再回退到仓库里曾经写死的账号。
-- Actions variable（仅首次部署需要）：`D1_DATABASE_ID`，见上节“首次部署”。
-- 现有 Worker 必须已绑定 `D1` 并配置原 `UUID`（或 `uuid`），除非走 `D1_DATABASE_ID` 首次部署路线。
-
-工作流读取现有 Worker 设置，生成忽略提交的 `.deploy/wrangler.jsonc`；发现其他未知绑定会中止，避免意外移除资源绑定。保留数据库 ID 和控制台变量，不自动创建替代数据库。然后运行测试、类型检查、dry run、无损建表和部署。成功部署仍需对实际服务域名做客户端验收。
-
-## 本地验证命令
-
-需要 Node.js 24；测试依赖已固定版本，不参与线上运行。
+Requires Node.js 24; test dependencies are pinned and are not part of the deployed Worker.
 
 ```text
 npm install
@@ -122,18 +112,20 @@ npm test
 npm run check
 ```
 
-本地 `wrangler dev` 需要自带 workerd 支持兼容性日期 `2026-09-30` 的 Wrangler。CI 里固定的 `wrangler@4.119.0` 可以 `deploy --dry-run`，但它的 workerd 只支持到 `2026-08-08`，不能把这份 Worker 跑起来。`npx wrangler@4.155.0 dev` 可以。
+Local `wrangler dev` needs a Wrangler whose bundled workerd supports compatibility date `2026-09-30`. The CI-pinned `wrangler@4.119.0` can `deploy --dry-run`, but its workerd only supports up to `2026-08-08` and cannot run this Worker locally; `npx wrangler@4.155.0 dev` can.
 
-`tests/worker.test.mjs` 使用真实 SQLite 执行计费 SQL，并模拟 sockets/WebSocket 验证连接生命周期。
-`tests/runtime.test.mjs` 使用 Miniflare/workerd 验证真实 Workers 运行时、D1 绑定、六种订阅和 WebSocket 鉴权。
-类型检查启用 checkJs，以 Cloudflare Workers 类型验证 API；它不是完整 strict TypeScript 审计。
+`tests/worker.test.mjs` runs the billing SQL against a real SQLite database and simulates sockets/WebSocket to verify the connection lifecycle. `tests/runtime.test.mjs` uses Miniflare/workerd to verify the real Workers runtime, D1 binding, the six subscriptions and WebSocket authentication. Type checking uses checkJs with the Cloudflare Workers types; it is not a full strict TypeScript audit.
 
-测试没有向你的 Cloudflare 账号写入任何数据，也不能替代真实客户端与出口网络的验收。
+Tests write nothing to your Cloudflare account and do not replace acceptance testing with a real client and the real egress network.
 
-## 核对参考
+## References
 
-- [Workers 最佳实践](https://developers.cloudflare.com/workers/best-practices/workers-best-practices/)
+- [Workers best practices](https://developers.cloudflare.com/workers/best-practices/workers-best-practices/)
 - [TCP sockets API](https://developers.cloudflare.com/workers/runtime-apis/tcp-sockets/)
 - [D1 Prepared Statements](https://developers.cloudflare.com/d1/worker-api/prepared-statements/)
 - [D1 Sessions](https://developers.cloudflare.com/d1/worker-api/d1-database/)
-- [Sing-box 配置迁移](https://sing-box.sagernet.org/migration/)
+- [Sing-box config migration](https://sing-box.sagernet.org/migration/)
+
+## License
+
+MIT — see [LICENSE](LICENSE).
