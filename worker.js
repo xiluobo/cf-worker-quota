@@ -552,15 +552,18 @@ async function handleRequest(request, env, ctx) {
     return openTunnel(request, cfg, database(env), ctx);
   }
   if (parts.length < 2 || !UUID_RE.test(parts[1])) return response('Not found', 404);
+  // QR images render without D1: a QR is just an encoding of a subscription
+  // URL, and the status page links to them lazily, so the page stays cheap.
+  // The target is validated against the full node list; the link itself is
+  // validated when fetched. The UUID comes from the path, so a buyer's QR
+  // encodes their own UUID.
+  if (kind === 'qr' && parts.length === 4) return qrResponse(cfg, url, parts[3], parts[1].toLowerCase());
   const db = database(env);
   let account;
   try { account = await resolveAccount(db, cfg, parts[1].toLowerCase()); } catch (error) { throw storageError(error); }
   if (!account) return response('Not found', 404);
   const usage = accountUsage(account);
   const rcfg = effectiveConfig(cfg, account);
-  // QR images are rendered on demand so the page itself stays cheap (Free plan CPU limit).
-  // The account was already resolved above, so a QR is only rendered for a real account.
-  if (kind === 'qr' && parts.length === 4) return qrResponse(rcfg, url, parts[3]);
   // Node-number validity is checked against this account's (possibly filtered) node list.
   if (parts.length > 3 || (!TYPES.has(kind) && parseSingleNode(kind, rcfg.nodes.length) < 0)) return response('Not found', 404);
   if (kind === 'usage') return response(JSON.stringify(usage), 200, 'application/json; charset=utf-8');
@@ -589,10 +592,10 @@ async function handleRequest(request, env, ctx) {
 
 // /UUID/qr/<ty|cl|sb|pty|pcl|psb|n1..nN> -> SVG QR code of that subscription link. No D1 access.
 const QR_TARGETS = new Set(['ty', 'cl', 'sb', 'pty', 'pcl', 'psb']);
-function qrResponse(cfg, url, target) {
+function qrResponse(cfg, url, target, uuid) {
   if (!QR_TARGETS.has(target) && parseSingleNode(target, cfg.nodes.length) < 0) return response('Not found', 404);
   let svg;
-  try { svg = qrToSVG(url.origin + '/' + cfg.uuid + '/' + target); }
+  try { svg = qrToSVG(url.origin + '/' + uuid + '/' + target); }
   catch (error) {
     if (String(error?.message || '').includes('too long')) throw new PublicError('Subscription link is too long to encode as a QR code', 400);
     throw error;
