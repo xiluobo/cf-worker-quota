@@ -410,6 +410,52 @@ test('early data works and connect failure falls back once without replay', asyn
   assert.equal(e.D1.used(), 4);
 });
 
+test('proxyip_backup is tried after proxyip fails; all-fail closes the tunnel', async () => {
+  const attempted = [];
+  globalThis.__connect = endpoint => {
+    attempted.push(endpoint);
+    if (attempted.length < 3) return { opened: Promise.reject(new Error('blocked')), closed: Promise.resolve(), close: async () => {} };
+    return echoConnect();
+  };
+  const e = env({ proxyip: 'primary.example:443', proxyip_backup: 'backup.example:8443' });
+  const cfg = mod.readConfig(e);
+  assert.equal(cfg.proxies.length, 2);
+  assert.equal(cfg.proxies[0].hostname, 'primary.example');
+  assert.equal(cfg.proxies[1].hostname, 'backup.example');
+  assert.equal(cfg.proxies[1].port, 8443);
+  const { ws, ctx } = await tunnel(e, Buffer.from(packet(UUID,[4,5])).toString('base64url'));
+  await until(() => ws.sent.length === 1);
+  assert.equal(attempted.length, 3);
+  assert.equal(attempted[1].hostname, 'primary.example');
+  assert.equal(attempted[2].hostname, 'backup.example');
+  ws.close(); await Promise.allSettled(ctx.promises);
+  assert.equal(e.D1.used(), 4);
+
+  // Every candidate fails: direct, primary and backup all refuse.
+  const failed = [];
+  globalThis.__connect = endpoint => {
+    failed.push(endpoint);
+    return { opened: Promise.reject(new Error('blocked')), closed: Promise.resolve(), close: async () => {} };
+  };
+  const e2 = env({ proxyip: 'primary.example:443', proxyip_backup: 'backup.example:8443' });
+  const t2 = await tunnel(e2, Buffer.from(packet(UUID,[4,5])).toString('base64url'));
+  await until(() => t2.ws.readyState === 3, 200);
+  assert.equal(t2.ws.code, 1011);
+  assert.equal(failed.length, 3);
+  assert.equal(failed[1].hostname, 'primary.example');
+  assert.equal(failed[2].hostname, 'backup.example');
+  await Promise.allSettled(t2.ctx.promises);
+});
+
+test('proxyip_backup parses, defaults and invalid values', () => {
+  const cfg = mod.readConfig(env({ proxyip: 'a.example', proxyip_backup: '[2001:db8::1]:8443' }));
+  assert.deepEqual(cfg.proxies, [{ hostname: 'a.example', port: 443 }, { hostname: '2001:db8::1', port: 8443 }]);
+  assert.deepEqual(mod.readConfig(env({ proxyip_backup: 'b.example:8443' })).proxies, [{ hostname: 'b.example', port: 8443 }]);
+  assert.deepEqual(mod.readConfig(env()).proxies, []);
+  assert.throws(() => mod.readConfig(env({ proxyip_backup: 'bad host' })), /proxyip/);
+  assert.throws(() => mod.readConfig(env({ proxyip_backup: 'c.example:99999' })), /port/);
+});
+
 test('accounting failures, text frames and excessive buffers close the tunnel', async () => {
   globalThis.__connect = echoConnect;
   const e = env(); const first = await tunnel(e);
