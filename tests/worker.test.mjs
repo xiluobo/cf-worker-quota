@@ -68,6 +68,7 @@ test('configuration is isolated, validates UUID/date/quota and accepts zero', ()
   for (const invalid of ['', 'no', UUID + ',' + UUID2]) assert.throws(() => mod.readConfig(env({ UUID: invalid })));
   for (const date of ['2026-02-30', 'bad', '2026-12-31T23:00:00']) assert.throws(() => mod.expiryMs(date));
   assert.equal(mod.expiryMs('2026-12-31'), Date.parse('2026-12-31T23:59:59.999Z'));
+  assert.equal(mod.expiryMs(), Date.parse('2027-12-31T23:59:59.999Z'), 'default expiry is 2027-12-31');
   assert.equal(mod.expiryMs('2026-12-31T23:00:00+08:00'), Date.parse('2026-12-31T15:00:00Z'));
   for (const value of [-1, 'NaN', Infinity]) assert.throws(() => mod.readConfig(env({ TOTAL_TRAFFIC: value })));
 });
@@ -97,6 +98,9 @@ test('all six subscriptions generate correct node counts and usage metadata', as
       assert.equal(name, '美国🇺🇸-' + (kind.startsWith('p') ? 8 : 1));
     } else if (kind.endsWith('cl')) {
       const cfg = JSON.parse(text); assert.equal(cfg.proxies.length, count); assert.equal(cfg['allow-lan'], false);
+      assert.equal(cfg.dns.enable, true, 'Clash config carries a DNS section');
+      assert.ok(Array.isArray(cfg.dns.nameserver) && cfg.dns.nameserver.length > 0);
+      assert.ok(cfg.proxies.every(p => p.udp === true), 'Clash proxies enable UDP relay (DNS-only on the Worker)');
     } else {
       const cfg = JSON.parse(text); assert.equal(cfg.outbounds.filter(o => o.type === 'vless').length, count);
       assert.equal(cfg.dns.servers[0].type, 'https');
@@ -142,6 +146,55 @@ test('atomic SQL enforces concurrent quota and preserves old traffic', async () 
   await assert.rejects(() => mod.charge(e.D1, { ...cfg, expires: 0 }, 1), /expired/);
   const empty = new D1();
   await assert.rejects(() => mod.charge(empty, { ...cfg, total: 0 }, 1)); assert.equal(empty.used(), 0);
+});
+
+test('batched billing flushes at the byte threshold and on the timer', async () => {
+  const e = env();
+  const cfg = mod.readConfig(e);
+  const ledger = new mod.UsageLedger(e.D1, cfg, 0, { flushBytes: 64, flushMs: 0 });
+  await ledger.authorize(40);
+  assert.equal(e.D1.used(), 0, 'below the flush threshold nothing is written yet');
+  assert.equal(e.D1.calls, 0);
+  await ledger.authorize(40);
+  assert.equal(e.D1.used(), 80, 'reaching the threshold flushes the buffer');
+  await ledger.authorize(10);
+  assert.equal(e.D1.used(), 80, 'small amounts stay buffered');
+  await ledger.flush();
+  assert.equal(e.D1.used(), 90);
+  ledger.clearTimer();
+
+  const timed = new mod.UsageLedger(e.D1, cfg, 90, { flushBytes: 1024 * 1024, flushMs: 50 });
+  await timed.authorize(10);
+  assert.equal(e.D1.used(), 90, 'timer has not fired yet');
+  await sleep(150);
+  assert.equal(e.D1.used(), 100, 'the timer flushes the buffer');
+  timed.clearTimer();
+});
+
+test('batched billing refuses the chunk that would exceed the cap and never double-charges a failed flush', async () => {
+  const e = env();
+  const cfg = { ...mod.readConfig(e), total: 100 };
+  const ledger = new mod.UsageLedger(e.D1, cfg, 0, { flushBytes: 1024 * 1024, flushMs: 0 });
+  for (let i = 0; i < 10; i++) await ledger.authorize(10);
+  assert.equal(e.D1.used(), 0, 'nothing flushed yet');
+  await assert.rejects(() => ledger.authorize(10), /Quota/);
+  assert.equal(e.D1.used(), 100, 'the flush that hit the cap still recorded the buffered bytes');
+  assert.equal(ledger.pending, 0);
+  await ledger.flush();
+  assert.equal(e.D1.used(), 100, 'flushing again does not re-charge');
+  ledger.clearTimer();
+
+  const failingCfg = { ...mod.readConfig(e), total: 1000 };
+  const failing = new mod.UsageLedger(e.D1, failingCfg, 100, { flushBytes: 1024 * 1024, flushMs: 0 });
+  await failing.authorize(60);
+  const callsBefore = e.D1.calls;
+  e.D1.sqlite.close();
+  await assert.rejects(() => failing.flush(), /not open/);
+  assert.equal(failing.pending, 0, 'failed bytes are dropped, not queued for a retry');
+  assert.equal(e.D1.calls, callsBefore, 'the failed flush never reached first()');
+  await failing.flush();
+  assert.equal(e.D1.calls, callsBefore, 'no retry, no second charge attempt');
+  failing.clearTimer();
 });
 
 test('VLESS parser handles fragmentation, IPv4, domains and IPv6; rejects wrong UUID/UDP', () => {
@@ -190,7 +243,7 @@ async function tunnel(e, header) {
   const res = await worker.fetch(new Request('https://worker.example/?ed=2560', { headers: { Upgrade: 'websocket', ...(header ? { 'sec-websocket-protocol': header } : {}) } }), e, ctx);
   return { res, ctx, ws: serverWS };
 }
-async function until(fn) { for (let i = 0; i < 200; i++) { if (fn()) return; await sleep(5); } throw new Error('Test condition timed out'); }
+async function until(fn, tries = 200) { for (let i = 0; i < tries; i++) { if (fn()) return; await sleep(5); } throw new Error('Test condition timed out'); }
 
 test('TCP includes first upload and download, fragmented header and clean shutdown', async () => {
   globalThis.__connect = echoConnect;
@@ -199,10 +252,13 @@ test('TCP includes first upload and download, fragmented header and clean shutdo
   const first = packet(UUID, [10,20,30]);
   ws.receive(first.slice(0,10)); ws.receive(first.slice(10));
   await until(() => ws.sent.length === 1);
-  assert.deepEqual([...ws.sent[0]], [0,0,10,20,30]); assert.equal(e.D1.used(), 6);
+  assert.deepEqual([...ws.sent[0]], [0,0,10,20,30]);
   ws.receive(new Uint8Array([40,50])); await until(() => ws.sent.length === 2);
-  assert.deepEqual([...ws.sent[1]], [40,50]); assert.equal(e.D1.used(), 10);
+  assert.deepEqual([...ws.sent[1]], [40,50]);
+  // Usage is buffered per connection and flushed on close, so D1 only shows
+  // it after the tunnel shuts down.
   ws.close(); await Promise.allSettled(ctx.promises);
+  assert.equal(e.D1.used(), 10);
 });
 
 test('quota blocks payload BEFORE socket write and rejects new connections', async () => {
@@ -240,9 +296,11 @@ test('DNS handles fragmented framing and counts query plus response', async () =
     ws.receive(Uint8Array.from([12, ...answer.slice(0,4)]));
     ws.receive(answer.slice(4));
     await until(() => ws.sent.length === 1);
-    assert.equal(requests, 1); assert.equal(e.D1.used(), 24);
+    assert.equal(requests, 1);
     assert.deepEqual([...ws.sent[0]], [0,0,0,12,...answer]);
+    // Query (12) + response (12) are buffered and flushed on close.
     ws.close(); await Promise.allSettled(ctx.promises);
+    assert.equal(e.D1.used(), 24);
   } finally { globalThis.fetch = realFetch; }
 });
 
@@ -257,14 +315,17 @@ test('early data works and connect failure falls back once without replay', asyn
   const { ws, ctx } = await tunnel(e, Buffer.from(packet(UUID,[4,5])).toString('base64url'));
   await until(() => ws.sent.length === 1);
   assert.equal(attempted.length, 2); assert.equal(attempted[1].hostname, 'backup.example');
-  assert.equal(e.D1.used(), 4); ws.close(); await Promise.allSettled(ctx.promises);
+  ws.close(); await Promise.allSettled(ctx.promises);
+  assert.equal(e.D1.used(), 4);
 });
 
 test('accounting failures, text frames and excessive buffers close the tunnel', async () => {
   globalThis.__connect = echoConnect;
   const e = env(); const first = await tunnel(e);
   e.D1.sqlite.close(); first.ws.receive(packet(UUID,[1]));
-  await until(() => first.ws.readyState === 3); assert.equal(first.ws.code, 1011);
+  // With batched billing the D1 failure only surfaces at the next flush
+  // (the 1 s timer), not on the first chunk, so allow time for the timer.
+  await until(() => first.ws.readyState === 3, 600); assert.equal(first.ws.code, 1011);
   await Promise.allSettled(first.ctx.promises);
   const text = await tunnel(env()); text.ws.receive('hello'); assert.equal(text.ws.code, 1003);
   const big = await tunnel(env()); big.ws.receive(new Uint8Array(2*1024**2+1)); assert.equal(big.ws.code, 1009);
@@ -278,11 +339,13 @@ test('binary frames delivered as Blob (compat >= 2026-03-17) are accepted in ord
   const first = packet(UUID, [7,8,9]);
   ws.receive(new Blob([first.slice(0, 5)])); ws.receive(new Blob([first.slice(5)]));
   await until(() => ws.sent.length === 1);
-  assert.deepEqual([...ws.sent[0]], [0,0,7,8,9]); assert.equal(e.D1.used(), 6);
+  assert.deepEqual([...ws.sent[0]], [0,0,7,8,9]);
   ws.receive(new Blob([new Uint8Array([1,2])])); ws.receive(new Uint8Array([3]).buffer);
   await until(() => ws.sent.length >= 2 && ws.sent.flatMap(b => [...b]).length === 8);
   assert.deepEqual(ws.sent.slice(1).flatMap(b => [...b]), [1,2,3]);
   ws.close(); await Promise.allSettled(ctx.promises);
+  // Upload 3+2+1 plus echo 3+2+1, flushed on close.
+  assert.equal(e.D1.used(), 12);
 });
 
 test('HEAD does not open a tunnel or return a body; logs redact UUIDs', async () => {

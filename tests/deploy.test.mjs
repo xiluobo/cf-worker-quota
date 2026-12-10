@@ -1,9 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { buildConfig, buildBootstrapConfig, DEPLOY_ENTRY } from '../scripts/prepare-deploy.mjs';
 
 test('deployment entry is the tested quota worker', () => {
   assert.equal(DEPLOY_ENTRY, '../worker.js');
+});
+
+test('deploy workflow only runs on code paths, never on docs-only changes', async () => {
+  const yml = await readFile(new URL('../.github/workflows/deploy.yml', import.meta.url), 'utf8');
+  for (const path of ['worker.js', 'tests/**', 'schema.sql', 'package.json', 'package-lock.json', 'tsconfig.json', 'scripts/**', '.github/workflows/**']) {
+    assert.ok(yml.includes(`- '${path}'`), `workflow triggers on ${path}`);
+  }
+  // Only the paths: block matters; the comment above it names the docs paths
+  // it deliberately excludes, so scope the check to that block.
+  const block = yml.slice(yml.indexOf('paths:'), yml.indexOf('workflow_dispatch:'));
+  for (const doc of ['README', 'LICENSE', 'reference/', 'DESKTOP-VERSION']) {
+    assert.ok(!block.includes(doc), `docs path ${doc} must not trigger a deploy`);
+  }
 });
 
 test('bootstrap config uses the provided D1 database without existing settings', () => {
