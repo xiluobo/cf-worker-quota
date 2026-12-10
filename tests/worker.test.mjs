@@ -189,6 +189,18 @@ test('missing/broken D1 fails closed; expired usage remains inspectable', async 
   assert.equal(res.status, 200); assert.equal((await res.json()).expired, true);
 });
 
+test('QR route serves SVG without D1', async () => {
+  // A QR is just an encoding of a subscription URL; it must not need D1,
+  // so the status page can link to QR images even when D1 is down.
+  // (request() already prefixes the UUID, so the suffix is just the route.)
+  const res = await request(env({ D1: null }), '/qr/ty');
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /image\/svg\+xml/);
+  assert.match(await res.text(), /<svg/);
+  const bad = await request(env({ D1: null }), '/qr/n99');
+  assert.equal(bad.status, 404);
+});
+
 test('atomic SQL enforces concurrent quota and preserves old traffic', async () => {
   const e = env(), cfg = { ...mod.readConfig(e), total: 100 };
   e.D1.sqlite.prepare('INSERT INTO traffic VALUES(?,?,?)').run(UUID, 10, 0);
