@@ -59,6 +59,36 @@ test('single-node subscriptions n1-n13 use plain country-flag names', async () =
   assert.ok(html.includes('单节点订阅'), 'page has single-node section');
 });
 
+test('NODES parses a configurable node list with per-country names', async () => {
+  const fb = '美国🇺🇸';
+  assert.deepEqual(mod.parseNodeList('', fb), []);
+  assert.deepEqual(mod.parseNodeList('  ', fb), []);
+  const nodes = mod.parseNodeList('www.visa.com.sg:80#SG, www.visa.com.tw:443#台湾, 104.16.0.1:443#US\nwww.visa.com.br:8443#BR; www.visa.com:80', fb);
+  assert.equal(nodes.length, 5);
+  assert.deepEqual(nodes[0], { host: 'www.visa.com.sg', port: 80, tls: false, name: '新加坡🇸🇬-1' });
+  assert.deepEqual(nodes[1], { host: 'www.visa.com.tw', port: 443, tls: true, name: '台湾🇹🇼-1' });
+  assert.deepEqual(nodes[2], { host: '104.16.0.1', port: 443, tls: true, name: '美国🇺🇸-1' });
+  assert.deepEqual(nodes[3], { host: 'www.visa.com.br', port: 8443, tls: true, name: '巴西🇧🇷-1' });
+  assert.deepEqual(nodes[4], { host: 'www.visa.com', port: 80, tls: false, name: '美国🇺🇸-2' });
+  assert.deepEqual(mod.parseNodeList('[2001:db8::1]:443#JP', fb)[0], { host: '2001:db8::1', port: 443, tls: true, name: '日本🇯🇵-1' });
+  assert.equal(mod.parseNodeList('example.com#🇰🇷', fb)[0].name, '韩国🇰🇷-1');
+  assert.equal(mod.parseNodeList('example.com', fb)[0].port, 443);
+  for (const bad of ['example.com:0#US', 'example.com:99999#US', 'example.com:abc#US', ':443#US', 'bad host:443#US']) assert.throws(() => mod.parseNodeList(bad, fb));
+  assert.equal(mod.parseSingleNode('n3', 3), 2);
+  assert.equal(mod.parseSingleNode('n4', 3), -1);
+  const e = env({ NODES: 'www.visa.com.sg:80#SG,www.visa.com.tw:443#TW' });
+  const cfg = mod.readConfig(e);
+  assert.equal(cfg.nodes.length, 2);
+  assert.equal(cfg.nodes[0].name, '新加坡🇸🇬-1');
+  assert.equal(cfg.nodes[1].name, '台湾🇹🇼-1');
+  assert.equal(mod.readConfig(env()).nodes.length, 13, 'NODES unset keeps the 13 defaults');
+  const res = await request(e, '/n2');
+  assert.equal(res.status, 200);
+  const links = Buffer.from(await res.text(), 'base64').toString('utf8').split('\n');
+  assert.equal(decodeURIComponent(new URL(links[0]).hash.slice(1)), '台湾🇹🇼-1');
+  assert.equal((await request(e, '/n3')).status, 404);
+});
+
 test('configuration is isolated, validates UUID/date/quota and accepts zero', () => {
   const one = mod.readConfig(env({ COUNTRY: 'JP', ip1: 'first.example' }));
   const two = mod.readConfig(env({ UUID: UUID2, COUNTRY: 'US' }));
