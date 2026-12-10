@@ -120,12 +120,16 @@ export function parseNodeList(input, fallbackCountry, fallbackCode = '') {
 }
 
 // Purchase plans (PLANS env var): a JSON array of {label, traffic_gb, days,
-// price_cny}. Unset means the three default monthly tiers. Country does not
-// change the price in this version.
+// price_cny}. Unset means the seven default tiers, from a 1-day card to a
+// 1-year card. Country does not change the price in this version.
 export const DEFAULT_PLANS = Object.freeze([
+  Object.freeze({ label: '日卡', traffic_gb: 10, days: 1, price_cny: 3 }),
+  Object.freeze({ label: '周卡', traffic_gb: 50, days: 7, price_cny: 6 }),
   Object.freeze({ label: '轻量', traffic_gb: 100, days: 30, price_cny: 9 }),
   Object.freeze({ label: '标准', traffic_gb: 200, days: 30, price_cny: 16 }),
-  Object.freeze({ label: '大流量', traffic_gb: 500, days: 30, price_cny: 29 })
+  Object.freeze({ label: '大流量', traffic_gb: 500, days: 30, price_cny: 29 }),
+  Object.freeze({ label: '季卡', traffic_gb: 300, days: 90, price_cny: 26 }),
+  Object.freeze({ label: '年卡', traffic_gb: 1000, days: 365, price_cny: 89 })
 ]);
 export function parsePlans(input) {
   if (!String(input || '').trim()) return DEFAULT_PLANS;
@@ -170,6 +174,26 @@ export function countryLabel(code) {
   return (info.cn + info.flag).slice(0, 100) || String(code || '');
 }
 
+// Optional integer env var with a default; out-of-range or non-integer values
+// are a config error (503), the same as the other validated settings.
+function intEnv(value, def, min, max) {
+  if (value === undefined || value === null || String(value).trim() === '') return def;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < min || n > max) throw new PublicError('Invalid numeric setting', 503);
+  return n;
+}
+
+// Spike threshold: fraction of quota (0.5 = 50%) burned inside the spike
+// window. A value above 1 is read as a percent, so 50 also means 50%.
+function parseSpikeThreshold(value, def = 0.5) {
+  if (value === undefined || value === null || String(value).trim() === '') return def;
+  let n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) throw new PublicError('Invalid SPIKE_THRESHOLD', 503);
+  if (n > 1) n = n / 100;
+  if (n <= 0 || n > 1) throw new PublicError('Invalid SPIKE_THRESHOLD', 503);
+  return n;
+}
+
 export function readConfig(env) {
   const uuid = String(env.uuid || env.UUID || '').trim().toLowerCase();
   if (!UUID_RE.test(uuid)) throw new PublicError('Configure one valid UUID v4 in UUID', 503);
@@ -185,6 +209,20 @@ export function readConfig(env) {
     plans: parsePlans(env.PLANS), payQrUrl: parsePayQrUrl(env.PAY_QR_URL),
     proxy: parseEndpoint(env.proxyip),
     cdnip: validHost(env.cdnip || 'www.visa.com.sg'),
+    // Security settings. Every one degrades gracefully when unset: the
+    // defaults keep current behaviour (admin by UUID only, no Turnstile,
+    // generous limits), so setting a var only tightens things.
+    maxConnections: intEnv(env.MAX_CONNECTIONS, 3, 1, 100),
+    adminPassword: String(env.ADMIN || '').trim(),
+    turnstileSiteKey: String(env.TURNSTILE_SITE_KEY || '').trim(),
+    turnstileSecretKey: String(env.TURNSTILE_SECRET_KEY || '').trim(),
+    orderLimit: intEnv(env.ORDER_LIMIT, 5, 1, 1000),
+    orderWindowMs: intEnv(env.ORDER_WINDOW_MS, 3600000, 60000, 86400000),
+    subFetchLimit: intEnv(env.SUB_FETCH_LIMIT, 48, 1, 10000),
+    subFetchWindowMs: intEnv(env.SUB_FETCH_WINDOW_MS, 86400000, 60000, 604800000),
+    rotateIntervalDays: intEnv(env.ROTATE_INTERVAL_DAYS, 30, 1, 365),
+    spikeThreshold: parseSpikeThreshold(env.SPIKE_THRESHOLD),
+    spikeWindowMs: intEnv(env.SPIKE_WINDOW_MS, 86400000, 3600000, 604800000),
     nodes: configuredNodes.length ? configuredNodes : DEFAULT_HOSTS.map((h, i) => ({
       host: validHost(env['ip' + (i + 1)] || h), port: portNumber(env['pt' + (i + 1)] || DEFAULT_PORTS[i]),
       tls: i >= 7, name: country + '-' + (i + 1), country: info.code
@@ -338,6 +376,209 @@ export async function rejectOrder(db, orderId) {
   if (order.status === 'pending')
     await db.prepare(`UPDATE orders SET status = 'rejected' WHERE id = ? AND status = 'pending'`).bind(order.id).first();
   return { ...order, status: order.status === 'pending' ? 'rejected' : order.status };
+}
+
+// ---- Security: rate limits, audit log, IP binding, usage marks, rotation ----
+// All of these degrade gracefully: when a table is missing (schema.sql not
+// applied yet) the protective check is skipped rather than breaking the
+// request, and observability writes never throw into the caller.
+
+// Constant-time string comparison (for passwords and session tokens).
+export function timingSafeEqual(a, b) {
+  const x = String(a || ''), y = String(b || '');
+  if (x.length !== y.length) return false;
+  let difference = 0;
+  for (let i = 0; i < x.length; i++) difference |= x.charCodeAt(i) ^ y.charCodeAt(i);
+  return difference === 0;
+}
+
+// Client IP: Cloudflare's connecting-IP header first, then X-Forwarded-For.
+// A spoofed XFF only affects the attacker's own rate-limit bucket.
+export function clientIP(request) {
+  const cf = request?.headers?.get?.('CF-Connecting-IP');
+  if (cf && cf.trim()) return cf.trim().slice(0, 100);
+  const xff = request?.headers?.get?.('X-Forwarded-For');
+  if (xff && xff.trim()) return xff.split(',')[0].trim().slice(0, 100);
+  return 'unknown';
+}
+
+// Client country: CF-IPCountry header first, then request.cf.country
+// (the header is what tests can set; both are set by Cloudflare).
+export function clientCountry(request) {
+  const h = request?.headers?.get?.('CF-IPCountry');
+  if (h && /^[A-Za-z]{2}$/.test(h.trim())) return h.trim().toUpperCase();
+  const cf = request?.cf?.country;
+  if (cf && /^[A-Za-z]{2}$/.test(String(cf).trim())) return String(cf).trim().toUpperCase();
+  return '';
+}
+
+// Fixed-window rate limit, one row per key in `rate_limits` (key, count,
+// window_start). The count is raised atomically and the window restarts when
+// it has passed, so no cleanup job is needed and old rows never accumulate.
+// Returns the count after this hit. Throws PublicError 429 when the count
+// exceeds `limit`. Other D1 errors propagate to the caller, which decides
+// whether to fail open (protective checks) or fail closed (billing).
+export async function checkRateLimit(db, key, limit, windowMs) {
+  const now = Date.now();
+  const row = await db.prepare(`INSERT INTO rate_limits (key, count, window_start) VALUES (?, 1, ?)
+    ON CONFLICT(key) DO UPDATE SET
+      count = CASE WHEN rate_limits.window_start + ? <= ? THEN 1 ELSE rate_limits.count + 1 END,
+      window_start = CASE WHEN rate_limits.window_start + ? <= ? THEN ? ELSE rate_limits.window_start END
+    RETURNING count`).bind(key, now, windowMs, now, windowMs, now, now).first();
+  const count = Number(row?.count ?? 0);
+  if (count > limit) throw new PublicError('Too many requests; please try again later', 429);
+  return count;
+}
+
+// Audit log (audit_log table). Admin actions are always recorded; security
+// events are throttled to one row per (kind, key) per hour so a scanner
+// cannot flood the log. Never throws: logging must not break the action.
+export async function auditLog(db, kind, uuid, detail, ip, throttleKey) {
+  try {
+    if (throttleKey) {
+      try { await checkRateLimit(db, 'audit:' + kind + ':' + throttleKey, 1, 3600000); }
+      catch (error) { if (error instanceof PublicError && error.status === 429) return; throw error; }
+    }
+    await db.prepare('INSERT INTO audit_log (ts, kind, uuid, detail, ip) VALUES (?, ?, ?, ?, ?)')
+      .bind(Date.now(), kind, uuid || '', detail || '', ip || '').first();
+  } catch {}
+}
+
+// Buyer UUID rotation. The old UUID is void immediately: the users row, any
+// orders, the IP-binding row and the usage marks all move to the new UUID,
+// and live connection rows for the old UUID are dropped (those clients must
+// reconnect with the new UUID). Also stamps rotated_ms so the self-service
+// frequency limit applies after an admin rotation too. Returns the new UUID.
+export async function rotateUserUuid(db, oldUuid) {
+  const id = String(oldUuid || '').trim().toLowerCase();
+  if (!UUID_RE.test(id)) throw new PublicError('Invalid UUID', 400);
+  const row = await db.prepare('SELECT uuid FROM users WHERE uuid = ?').bind(id).first();
+  if (!row) throw new PublicError('User not found', 404);
+  const next = crypto.randomUUID();
+  const now = Date.now();
+  await db.prepare('UPDATE users SET uuid = ? WHERE uuid = ?').bind(next, id).first();
+  await db.prepare('UPDATE orders SET uuid = ? WHERE uuid = ?').bind(next, id).first();
+  await db.prepare('UPDATE user_meta SET uuid = ?, rotated_ms = ? WHERE uuid = ?').bind(next, now, id).first();
+  await db.prepare(`INSERT OR IGNORE INTO user_meta (uuid, first_ip, first_country, last_ip, last_country, rotated_ms)
+    VALUES (?, '', '', '', '', ?)`).bind(next, now).first();
+  await db.prepare('UPDATE usage_marks SET uuid = ? WHERE uuid = ?').bind(next, id).first();
+  await db.prepare('DELETE FROM connections WHERE uuid = ?').bind(id).first();
+  return next;
+}
+
+// Find a buyer by a UUID prefix (the admin list only ever shows a prefix, so
+// actions identify users by it). Returns the full UUID, null when nothing
+// matches, and throws when the prefix is ambiguous.
+export async function findUserByPrefix(db, prefix) {
+  const p = String(prefix || '').trim().toLowerCase();
+  if (!/^[0-9a-f-]{8,36}$/.test(p)) return null;
+  const rows = await db.prepare('SELECT uuid FROM users WHERE uuid LIKE ?').bind(p + '%').all();
+  const list = rows?.results || [];
+  if (list.length > 1) throw new PublicError('Ambiguous user prefix', 400);
+  return list.length ? list[0].uuid : null;
+}
+
+// ---- Concurrent connections (best-effort, D1-backed) ----
+// A buyer's live tunnels are rows in `connections` (uuid, conn_id, last_seen).
+// The count is best-effort, not exact: two isolates can admit a connection
+// at the same instant and briefly exceed the limit, and a row lingers until
+// its TTL passes if an isolate dies before deleting it. Registration drops
+// stale rows, counts the live ones, and refuses when at/over the limit.
+// last_seen is refreshed at most once a minute while data flows, so an open
+// connection is never counted stale while it is alive.
+const CONN_TTL_MS = 180000;
+const CONN_SEEN_MS = 60000;
+
+// Returns a conn_id for the new connection, or null when the limit cannot be
+// enforced (missing table / D1 error) — in that case the tunnel proceeds
+// without tracking, so the limit never breaks a connection.
+export async function registerConnection(db, uuid, maxConnections) {
+  const now = Date.now();
+  try {
+    await db.prepare('DELETE FROM connections WHERE last_seen <= ?').bind(now - CONN_TTL_MS).first();
+    const row = await db.prepare('SELECT COUNT(*) AS n FROM connections WHERE uuid = ? AND last_seen > ?')
+      .bind(uuid, now - CONN_TTL_MS).first();
+    if (Number(row?.n ?? 0) >= maxConnections) throw new PublicError('Too many connections for this account', 403);
+    const connId = crypto.randomUUID();
+    await db.prepare('INSERT INTO connections (uuid, conn_id, last_seen) VALUES (?, ?, ?)').bind(uuid, connId, now).first();
+    return connId;
+  } catch (error) {
+    if (error instanceof PublicError && error.status === 403) throw error;
+    return null;
+  }
+}
+
+export async function refreshConnectionSeen(db, uuid, connId) {
+  try { await db.prepare('UPDATE connections SET last_seen = ? WHERE uuid = ? AND conn_id = ?').bind(Date.now(), uuid, connId).first(); } catch {}
+}
+
+export async function removeConnection(db, uuid, connId) {
+  try { await db.prepare('DELETE FROM connections WHERE uuid = ? AND conn_id = ?').bind(uuid, connId).first(); } catch {}
+}
+
+// ---- IP / region binding (flag only, never blocks) ----
+// Records the IP + country a buyer first connects from (user_meta). On later
+// sightings only last_ip/last_country move. The admin list flags a buyer
+// whose current country differs from the first country — the strong signal
+// for account sharing; a bare IP change inside one country is normal
+// (dynamic IPs) and is shown but does not flag. Never throws.
+export async function recordIpBinding(db, uuid, ip, country) {
+  try {
+    if (!uuid || !ip || ip === 'unknown') return;
+    const row = await db.prepare('SELECT first_ip, first_country, last_ip, last_country FROM user_meta WHERE uuid = ?').bind(uuid).first();
+    if (!row) {
+      await db.prepare(`INSERT INTO user_meta (uuid, first_ip, first_country, last_ip, last_country, rotated_ms)
+        VALUES (?, ?, ?, ?, ?, 0)`).bind(uuid, ip, country || '', ip, country || '').first();
+      return;
+    }
+    if (row.last_ip !== ip || row.last_country !== (country || '')) {
+      await db.prepare('UPDATE user_meta SET last_ip = ?, last_country = ? WHERE uuid = ?').bind(ip, country || '', uuid).first();
+    }
+  } catch {}
+}
+
+// Returns the binding row for a buyer (or null). The caller derives the flag:
+// current country (last_country) differs from first_country.
+export async function getIpBinding(db, uuid) {
+  try {
+    const row = await db.prepare('SELECT first_ip, first_country, last_ip, last_country FROM user_meta WHERE uuid = ?').bind(uuid).first();
+    return row || null;
+  } catch { return null; }
+}
+
+// ---- Usage marks / spike flag ----
+// A mark is a (uuid, ts, used_bytes) snapshot, at most one per user per hour,
+// recorded when a buyer fetches a subscription or opens a tunnel. The admin
+// list compares current usage against the oldest mark inside the spike
+// window: burning >= threshold of quota since that mark flags the buyer for
+// manual review. Never throws; marks older than 48 h are pruned on insert.
+export async function recordUsageMark(db, uuid, usedBytes) {
+  try {
+    const now = Date.now();
+    const latest = await db.prepare('SELECT MAX(ts) AS t FROM usage_marks WHERE uuid = ?').bind(uuid).first();
+    if (now - Number(latest?.t ?? 0) < 3600000) return;
+    await db.prepare('INSERT INTO usage_marks (uuid, ts, used_bytes) VALUES (?, ?, ?)').bind(uuid, now, usedBytes).first();
+    await db.prepare('DELETE FROM usage_marks WHERE uuid = ? AND ts < ?').bind(uuid, now - 2 * 86400000).first();
+  } catch {}
+}
+
+// True when the buyer burned >= threshold of their quota since the oldest
+// mark inside the window (or since account creation when the account is
+// younger than the window and has no mark). Flag only; never disables.
+export async function isUsageSpike(db, user, threshold, windowMs) {
+  try {
+    const now = Date.now();
+    const total = Number(user.total_bytes);
+    if (!total || total <= 0) return false;
+    const used = Number(user.used_bytes ?? 0);
+    const mark = await db.prepare(`SELECT used_bytes, ts FROM usage_marks WHERE uuid = ? AND ts >= ?
+      ORDER BY ts ASC LIMIT 1`).bind(user.uuid, now - windowMs).first();
+    let baseline = 0;
+    if (mark) baseline = Number(mark.used_bytes ?? 0);
+    else if (Number(user.created_ms) >= now - windowMs) baseline = 0;
+    else return false;
+    return (used - baseline) / total >= threshold;
+  } catch { return false; }
 }
 
 // Display name for a node: country-flag base name plus live remaining traffic
@@ -543,7 +784,9 @@ async function handleRequest(request, env, ctx) {
     if (parts.length < 2 || !equalUUID(parts[1], cfg.uuid)) return response('Not found', 404);
     return handleAdmin(request, env, cfg, url, parts);
   }
-  if (request.method !== 'GET' && request.method !== 'HEAD') return response('Method not allowed', 405, undefined, { Allow: 'GET, HEAD' });
+  if (request.method !== 'GET' && request.method !== 'HEAD'
+    && !(request.method === 'POST' && kind === 'rotate' && parts.length === 3))
+    return response('Method not allowed', 405, undefined, { Allow: 'GET, HEAD' });
   if (ws) {
     // A tunnel carries no UUID in its URL; the user is resolved from the
     // VLESS header inside openTunnel, so no quota check happens here.
@@ -569,9 +812,18 @@ async function handleRequest(request, env, ctx) {
   const db = database(env);
   let account;
   try { account = await resolveAccount(db, cfg, parts[1].toLowerCase()); } catch (error) { throw storageError(error); }
-  if (!account) return response('Not found', 404);
+  if (!account) {
+    await auditLog(db, 'bad_uuid', parts[1].toLowerCase(), 'unknown UUID', clientIP(request), clientIP(request));
+    return response('Not found', 404);
+  }
   const usage = accountUsage(account);
   const rcfg = effectiveConfig(cfg, account);
+  // Buyer self-service UUID rotation: POST /<uuid>/rotate. The owner UUID
+  // cannot rotate here (it lives in env); see handleSelfRotate.
+  if (kind === 'rotate' && parts.length === 3) {
+    if (request.method !== 'POST') return response('Method not allowed', 405, undefined, { Allow: 'POST' });
+    return handleSelfRotate(request, db, cfg, account, url);
+  }
   // Node-number validity is checked against this account's (possibly filtered) node list.
   if (parts.length > 3 || (!TYPES.has(kind) && parseSingleNode(kind, rcfg.nodes.length) < 0)) return response('Not found', 404);
   if (kind === 'usage') return response(JSON.stringify(usage), 200, 'application/json; charset=utf-8');
@@ -588,8 +840,24 @@ async function handleRequest(request, env, ctx) {
   };
   // Display names carry live remaining traffic and expiry; node host/port/tls unchanged.
   const displayNodes = withDisplayNames(rcfg.nodes, usage);
-  if (!kind) return renderPage(rcfg, usage, url.origin, displayNodes, account.status !== 'active' ? '已停用' : null);
-  if (blocked) return response(blocked, 403);
+  if (!kind) return renderPage(rcfg, usage, url.origin, displayNodes, account.status !== 'active' ? '已停用' : null, account);
+  if (blocked) {
+    if (usage.exhausted) await auditLog(db, 'quota_block', account.uuid, 'quota exhausted', clientIP(request), account.uuid);
+    return response(blocked, 403);
+  }
+  // Subscription-fetch rate limit (the status page, /usage and QR return
+  // earlier and are not counted). A missing rate_limits table fails open.
+  try {
+    await checkRateLimit(db, 'sub:' + account.uuid, cfg.subFetchLimit, cfg.subFetchWindowMs);
+  } catch (error) {
+    if (error instanceof PublicError && error.status === 429) throw error;
+  }
+  // Buyer observability (owner exempt): an hourly usage mark for the spike
+  // flag, and the IP/region binding. Both are best-effort and never throw.
+  if (account.source === 'user') {
+    await recordUsageMark(db, account.uuid, account.used);
+    await recordIpBinding(db, account.uuid, clientIP(request), clientCountry(request));
+  }
   const single = parseSingleNode(kind, displayNodes.length);
   if (single >= 0) return response(utf8Base64(vlessURI(rcfg, host, displayNodes[single])), 200, undefined, headers);
   const nodes = displayNodes.filter(n => !(rcfg.tlsOnly || kind.startsWith('p')) || n.tls);
@@ -612,14 +880,47 @@ function qrResponse(cfg, url, target, uuid) {
     { 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'" });
 }
 
+// ---- Buyer self-service UUID rotation (POST /<uuid>/rotate) ----
+// Buyer self-service UUID rotation: POST /<uuid>/rotate. The owner UUID
+// cannot rotate here (it lives in env). Limited to once per
+// ROTATE_INTERVAL_DAYS (default 30) and to a few attempts per hour, so it
+// cannot be spammed. Returns a page showing the new UUID and subscription.
+async function handleSelfRotate(request, db, cfg, account, url) {
+  const e = escapeHTML;
+  if (account.source !== 'user') throw new PublicError('The owner UUID cannot be rotated here', 403);
+  const ip = clientIP(request);
+  try {
+    await checkRateLimit(db, 'rotate:' + account.uuid, 3, 3600000);
+  } catch (error) {
+    if (error instanceof PublicError && error.status === 429) throw error;
+  }
+  const intervalMs = cfg.rotateIntervalDays * 86400000;
+  let meta = null;
+  try { meta = await db.prepare('SELECT rotated_ms FROM user_meta WHERE uuid = ?').bind(account.uuid).first(); } catch {}
+  const last = Number(meta?.rotated_ms ?? 0);
+  if (last && Date.now() - last < intervalMs) {
+    const days = Math.ceil((intervalMs - (Date.now() - last)) / 86400000);
+    throw new PublicError('UUID rotation is limited to once per ' + cfg.rotateIntervalDays + ' days; please try again in ' + days + ' day(s)', 429);
+  }
+  let next;
+  try { next = await rotateUserUuid(db, account.uuid); } catch (error) { throw storageError(error); }
+  await auditLog(db, 'self_rotate', account.uuid, 'rotated to ' + next.slice(0, 8) + '…', ip);
+  const sub = url.origin + '/' + next + '/ty';
+  return simplePage('UUID 已轮换', `<section><p>旧 UUID 已立即失效，请更新你的订阅。</p>
+  <label>新 UUID</label><input readonly value="${e(next)}">
+  <label>新通用订阅</label><input readonly value="${e(sub)}">
+  <details><summary>新订阅二维码</summary><img loading="lazy" width="160" height="160" alt="订阅二维码" src="${e(url.origin + '/' + next + '/qr/ty')}"></details>
+  <p><small>下次轮换需间隔 ${cfg.rotateIntervalDays} 天。</small></p></section>`, "'self'");
+}
+
 // ---- Public purchase pages (no UUID in the path) ----
 // Minimal page shell for form pages (no JavaScript). img-src allows https so
 // the merchant's 收款码 image can be hosted anywhere; form-action is self.
-function simplePage(title, body, imgSrc = "'none'") {
+function simplePage(title, body, imgSrc = "'none'", cspExtra = '') {
   const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHTML(title)}</title>
   <style>*{box-sizing:border-box}body{font:16px/1.6 system-ui;margin:0;background:#f2f5f9;color:#172437}main{max-width:640px;margin:40px auto;padding:24px}section{background:white;padding:24px;border-radius:16px;margin:18px 0}h1{margin:0}small{color:#526273}label{display:block;margin-top:12px}input,select{width:100%;padding:10px;border:1px solid #bcc8d7;border-radius:6px}input[type=radio]{width:auto}button{margin-top:16px;padding:10px 18px;border:0;border-radius:6px;background:#145ad3;color:white;cursor:pointer}table{width:100%;border-collapse:collapse}td,th{border-bottom:1px solid #e3e9f0;padding:8px 4px;text-align:left;vertical-align:top}.qr{border:2px dashed #bcc8d7;border-radius:12px;padding:24px;text-align:center;color:#526273}.qr img{max-width:260px;width:100%}details{margin:8px 0}summary{cursor:pointer;color:#145ad3}details img{display:block;margin:10px 0}</style></head>
   <body><main><h1>${escapeHTML(title)}</h1>${body}</main></body></html>`;
-  return response(html, 200, 'text/html; charset=utf-8', { 'Content-Security-Policy': `default-src 'none'; img-src ${imgSrc}; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'` });
+  return response(html, 200, 'text/html; charset=utf-8', { 'Content-Security-Policy': `default-src 'none'; img-src ${imgSrc}; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'${cspExtra ? '; ' + cspExtra : ''}` });
 }
 
 function redirect303(location) {
@@ -655,10 +956,17 @@ function renderBuyPage(cfg, url) {
     const qr = cfg.payQrUrl
       ? `<div class="qr"><img src="${e(cfg.payQrUrl)}" alt="收款码"></div>`
       : `<div class="qr">收款码待商家上传</div>`;
+    // Turnstile widget, only when a site key is set. Its script and iframe
+    // need their origins in the page CSP (passed as cspExtra).
+    const turnstile = cfg.turnstileSiteKey
+      ? `<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script><div class="cf-turnstile" data-sitekey="${e(cfg.turnstileSiteKey)}"></div>`
+      : '';
     return simplePage('付款', `<section><p>套餐：${e(plan.label)} · ${plan.traffic_gb}G / ${plan.days}天<br>国家：${e(country.label)}<br>应付金额：<strong>¥${plan.price_cny}</strong></p><p><small>请按上方金额付款。流量与有效期自商家确认开通时起算。</small></p>${qr}
     <form method="post" action="/buy/order"><input type="hidden" name="plan" value="${cfg.plans.indexOf(plan)}"><input type="hidden" name="country" value="${country.code}">
     <label>交易单号（可选，填微信/支付宝付款后的单号方便核对）<input name="buyer_txn" maxlength="128" autocomplete="off"></label>
-    <button type="submit">我已付款</button></form><p><a href="/buy">重新选择</a></p></section>`, "'self' https:");
+    ${turnstile}
+    <button type="submit">我已付款</button></form><p><a href="/buy">重新选择</a></p></section>`, "'self' https:",
+    turnstile ? 'script-src https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com' : '');
   }
   const planOptions = cfg.plans.map((p, i) => `<label><input type="radio" name="plan" value="${i}"${i === 0 ? ' checked' : ''}> ${e(p.label)} · ${p.traffic_gb}G / ${p.days}天 · ¥${p.price_cny}</label>`).join('');
   const countryOptions = countries.map(c => `<option value="${c.code}">${e(c.label)}</option>`).join('');
@@ -676,9 +984,36 @@ async function createOrderEndpoint(request, cfg, db, url) {
   const plan = Number.isInteger(planIndex) ? cfg.plans[planIndex] : undefined;
   if (!plan) throw new PublicError('Invalid plan', 400);
   if (!nodeCountries(cfg.nodes).some(c => c.code === country)) throw new PublicError('Invalid country', 400);
+  // Order rate limit per IP (a missing rate_limits table fails open).
+  try {
+    await checkRateLimit(db, 'buy:' + clientIP(request), cfg.orderLimit, cfg.orderWindowMs);
+  } catch (error) {
+    if (error instanceof PublicError && error.status === 429) throw error;
+  }
+  // Turnstile human verification, enforced only when the secret key is set.
+  if (cfg.turnstileSecretKey) await verifyTurnstile(cfg, String(form.get('cf-turnstile-response') || ''));
   let id;
   try { id = await createOrderRow(db, plan, country, buyerTxn); } catch (error) { throw storageError(error); }
   return redirect303('/order/' + id);
+}
+
+// Verify a Turnstile token against Cloudflare's siteverify endpoint.
+// Only called when TURNSTILE_SECRET_KEY is set; otherwise skipped entirely.
+async function verifyTurnstile(cfg, token) {
+  if (!token) throw new PublicError('Please complete the human verification', 400);
+  let res;
+  try {
+    res = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ secret: cfg.turnstileSecretKey, response: token })
+    });
+  } catch {
+    throw new PublicError('Human verification is temporarily unavailable; please retry', 503);
+  }
+  let data = null;
+  try { data = await res.json(); } catch { /* fall through to the failure below */ }
+  if (!data?.success) throw new PublicError('Human verification failed; please retry', 400);
 }
 
 async function renderOrderPage(cfg, db, url, orderId) {
@@ -705,13 +1040,70 @@ async function renderOrderPage(cfg, db, url, orderId) {
 }
 
 // ---- Admin (owner UUID only) ----
+// Admin second password (ADMIN env var). When unset, the owner UUID alone
+// is enough (current behaviour). When set, GET pages need a session cookie
+// (set by the login form); POST actions also accept the password as a form
+// field, so curl-style calls keep working. The password is never in a URL.
+async function adminSessionToken(cfg) {
+  const hash = await crypto.subtle.digest('SHA-256', encoder.encode(cfg.adminPassword + ':' + cfg.uuid));
+  return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function adminAuthed(request, cfg) {
+  if (!cfg.adminPassword) return true;
+  const cookie = request.headers.get('Cookie') || '';
+  const m = /(?:^|;\s*)admin_session=([^;]+)/.exec(cookie);
+  if (!m) return false;
+  return timingSafeEqual(m[1], await adminSessionToken(cfg));
+}
+
+// For POST actions: the session cookie, or the password form field.
+async function requireAdmin(request, cfg, form) {
+  if (!cfg.adminPassword) return;
+  if (await adminAuthed(request, cfg)) return;
+  const pw = String(form?.get?.('password') || '');
+  if (pw && timingSafeEqual(pw, cfg.adminPassword)) return;
+  throw new PublicError('Admin password required', 403);
+}
+
+function renderAdminLogin() {
+  return simplePage('管理员登录', `<section><form method="post" action="login">
+  <label>管理员密码<input type="password" name="password" autocomplete="current-password"></label>
+  <button type="submit">登录</button></form></section>`);
+}
+
+async function adminLogin(request, cfg, url) {
+  let form;
+  try { form = await request.formData(); } catch { throw new PublicError('Invalid form data', 400); }
+  const pw = String(form.get('password') || '');
+  if (!pw || !timingSafeEqual(pw, cfg.adminPassword)) throw new PublicError('Admin password incorrect', 403);
+  const res = redirect303('/' + cfg.uuid + '/admin/users');
+  res.headers.set('Set-Cookie', `admin_session=${await adminSessionToken(cfg)}; HttpOnly; Path=/${cfg.uuid}/admin; SameSite=Lax; Max-Age=86400`);
+  return res;
+}
+
 async function handleAdmin(request, env, cfg, url, parts) {
   const sub = parts[3] || '';
   const db = database(env);
-  if (sub === 'users' && parts.length === 4 && request.method === 'GET') {
-    let rows;
-    try { ({ results: rows } = await db.prepare('SELECT uuid, total_bytes, used_bytes, expires_ms, country, status, created_ms FROM users ORDER BY created_ms DESC').bind().all()); } catch (error) { throw storageError(error); }
-    return renderAdminUsers(rows || []);
+  if (cfg.adminPassword) {
+    if (sub === 'login' && parts.length === 4) {
+      if (request.method === 'GET') return renderAdminLogin();
+      if (request.method === 'POST') return adminLogin(request, cfg, url);
+      return response('Method not allowed', 405, undefined, { Allow: 'GET, POST' });
+    }
+    // GET pages need the session cookie; POST actions also accept the
+    // password as a form field (checked by the action handler).
+    if (request.method === 'GET' && !await adminAuthed(request, cfg))
+      return redirect303('/' + cfg.uuid + '/admin/login');
+  }
+  if (sub === 'users' && parts.length === 4) {
+    if (request.method === 'GET') {
+      let rows;
+      try { ({ results: rows } = await db.prepare('SELECT uuid, total_bytes, used_bytes, expires_ms, country, status, created_ms FROM users ORDER BY created_ms DESC').bind().all()); } catch (error) { throw storageError(error); }
+      return renderAdminUsers(rows || [], db, cfg);
+    }
+    if (request.method === 'POST') return adminUserAction(request, db, cfg, url);
+    return response('Method not allowed', 405, undefined, { Allow: 'GET, POST' });
   }
   if (sub === 'orders' && parts.length === 4) {
     if (request.method === 'GET') {
@@ -719,19 +1111,44 @@ async function handleAdmin(request, env, cfg, url, parts) {
       try { ({ results: rows } = await db.prepare('SELECT id, plan_label, traffic_gb, days, price_cny, amount_cny, country, status, buyer_txn, created_ms, activated_ms, uuid FROM orders ORDER BY created_ms DESC').bind().all()); } catch (error) { throw storageError(error); }
       return renderAdminOrders(rows || [], url.pathname);
     }
-    if (request.method === 'POST') return adminOrderAction(request, db, url);
+    if (request.method === 'POST') return adminOrderAction(request, db, cfg, url);
     return response('Method not allowed', 405, undefined, { Allow: 'GET, POST' });
+  }
+  if (sub === 'audit' && parts.length === 4) {
+    if (request.method === 'GET') {
+      let rows;
+      try { ({ results: rows } = await db.prepare('SELECT id, ts, kind, uuid, detail, ip FROM audit_log ORDER BY ts DESC, id DESC LIMIT 100').bind().all()); } catch (error) { throw storageError(error); }
+      return renderAdminAudit(rows || []);
+    }
+    return response('Method not allowed', 405, undefined, { Allow: 'GET' });
   }
   return response('Not found', 404);
 }
 
-function renderAdminUsers(rows) {
+// The users list also shows the two flags (usage spike, IP/region change)
+// and the per-user actions. UUIDs are still shown truncated; actions
+// identify a user by a 12-char prefix, resolved by findUserByPrefix.
+async function renderAdminUsers(rows, db, cfg) {
   const e = escapeHTML;
-  const body = rows.length ? `<section><table><tr><th>UUID</th><th>国家</th><th>额度</th><th>已用</th><th>剩余</th><th>到期</th><th>状态</th></tr>${rows.map(r => {
+  const enriched = [];
+  for (const r of rows) {
+    const spike = await isUsageSpike(db, r, cfg.spikeThreshold, cfg.spikeWindowMs);
+    const binding = await getIpBinding(db, String(r.uuid));
+    const ipChanged = !!(binding && binding.first_country && binding.last_country && binding.first_country !== binding.last_country);
+    enriched.push({ ...r, spike, ipChanged, binding });
+  }
+  const body = enriched.length ? `<section><table><tr><th>UUID</th><th>国家</th><th>额度</th><th>已用</th><th>剩余</th><th>到期</th><th>状态</th><th>提醒</th><th>操作</th></tr>${enriched.map(r => {
     const total = Number(r.total_bytes), used = Number(r.used_bytes ?? 0);
-    return `<tr><td>${e(String(r.uuid).slice(0, 8))}…</td><td>${e(countryLabel(r.country))}</td><td>${(total / GIB).toFixed(2)}G</td><td>${(used / GIB).toFixed(2)}G</td><td>${(Math.max(0, total - used) / GIB).toFixed(2)}G</td><td>${e(new Date(Number(r.expires_ms)).toISOString().slice(0, 10))}</td><td>${e(r.status)}</td></tr>`;
+    const prefix = String(r.uuid).slice(0, 12);
+    const warn = [];
+    if (r.spike) warn.push('用量激增');
+    if (r.ipChanged) warn.push('IP/地区变化' + (r.binding ? `（${e(r.binding.first_country || '?')}→${e(r.binding.last_country || '?')}）` : ''));
+    const action = r.status === 'active'
+      ? `<form method="post" action="users" style="display:inline"><input type="hidden" name="prefix" value="${e(prefix)}"><input type="hidden" name="action" value="rotate"><button type="submit">轮换UUID</button></form> <form method="post" action="users" style="display:inline"><input type="hidden" name="prefix" value="${e(prefix)}"><input type="hidden" name="action" value="disable"><button type="submit">停用</button></form>`
+      : `<form method="post" action="users" style="display:inline"><input type="hidden" name="prefix" value="${e(prefix)}"><input type="hidden" name="action" value="enable"><button type="submit">启用</button></form>`;
+    return `<tr><td>${e(String(r.uuid).slice(0, 8))}…</td><td>${e(countryLabel(r.country))}</td><td>${(total / GIB).toFixed(2)}G</td><td>${(used / GIB).toFixed(2)}G</td><td>${(Math.max(0, total - used) / GIB).toFixed(2)}G</td><td>${e(new Date(Number(r.expires_ms)).toISOString().slice(0, 10))}</td><td>${e(r.status)}</td><td>${e(warn.join('；'))}</td><td>${action}</td></tr>`;
   }).join('')}</table></section>` : `<section><p>暂无用户。</p></section>`;
-  return simplePage('用户管理', body);
+  return simplePage('用户管理', body + `<p><a href="orders">订单管理</a> · <a href="audit">审计日志</a></p>`);
 }
 
 function renderAdminOrders(rows, path) {
@@ -742,18 +1159,63 @@ function renderAdminOrders(rows, path) {
       : `<a href="/order/${e(r.id)}">查看</a>`;
     return `<tr><td>${e(r.id)}</td><td>${e(r.plan_label)} · ${r.traffic_gb}G/${r.days}天</td><td>${e(countryLabel(r.country))}</td><td>¥${r.amount_cny}</td><td>${e(r.buyer_txn || '')}</td><td>${e(r.status)}</td><td>${e(new Date(Number(r.created_ms)).toISOString().slice(0, 10))}</td><td>${action}</td></tr>`;
   }).join('')}</table></section>` : `<section><p>暂无订单。</p></section>`;
-  return simplePage('订单管理', body);
+  return simplePage('订单管理', body + `<p><a href="users">用户管理</a> · <a href="audit">审计日志</a></p>`);
 }
 
-async function adminOrderAction(request, db, url) {
+function renderAdminAudit(rows) {
+  const e = escapeHTML;
+  const body = rows.length ? `<section><table><tr><th>时间</th><th>事件</th><th>UUID</th><th>详情</th><th>IP</th></tr>${rows.map(r => `<tr><td>${e(new Date(Number(r.ts)).toISOString().slice(0, 19).replace('T', ' '))}</td><td>${e(r.kind)}</td><td>${r.uuid ? e(String(r.uuid).slice(0, 8)) + '…' : ''}</td><td>${e(r.detail || '')}</td><td>${e(r.ip || '')}</td></tr>`).join('')}</table></section>` : `<section><p>暂无审计记录。</p></section>`;
+  return simplePage('审计日志', body + `<p><a href="users">用户管理</a> · <a href="orders">订单管理</a></p>`);
+}
+
+// Admin user actions: rotate (one-click UUID rotation), disable / enable.
+// Identifies the user by the 12-char prefix from the list page. Rotation
+// renders the new UUID directly (the admin must copy it to the buyer);
+// disable/enable redirect back to the list.
+async function adminUserAction(request, db, cfg, url) {
   let form;
   try { form = await request.formData(); } catch { throw new PublicError('Invalid form data', 400); }
+  await requireAdmin(request, cfg, form);
+  const action = String(form.get('action') || '');
+  const prefix = String(form.get('prefix') || '').trim();
+  const ip = clientIP(request);
+  let uuid = null;
+  try { uuid = await findUserByPrefix(db, prefix); } catch (error) { throw storageError(error); }
+  if (!uuid) throw new PublicError('User not found', 404);
+  try {
+    if (action === 'rotate') {
+      const next = await rotateUserUuid(db, uuid);
+      await auditLog(db, 'rotate', uuid, 'rotated to ' + next.slice(0, 8) + '… (admin)', ip);
+      const e = escapeHTML;
+      return simplePage('UUID 已轮换', `<section><p>用户 ${e(uuid.slice(0, 8))}… 的 UUID 已轮换，旧 UUID 立即失效。</p>
+      <label>新 UUID</label><input readonly value="${e(next)}">
+      <label>新通用订阅</label><input readonly value="${e(url.origin + '/' + next + '/ty')}"></section>
+      <p><small>请把新 UUID / 订阅发给买家。刷新此页会再次轮换。</small></p><p><a href="users">返回用户管理</a></p>`);
+    }
+    if (action === 'disable' || action === 'enable') {
+      const status = action === 'disable' ? 'disabled' : 'active';
+      await db.prepare('UPDATE users SET status = ? WHERE uuid = ?').bind(status, uuid).first();
+      await auditLog(db, action, uuid, 'status -> ' + status, ip);
+    } else throw new PublicError('Invalid action', 400);
+  } catch (error) { throw storageError(error); }
+  return redirect303(url.pathname);
+}
+
+async function adminOrderAction(request, db, cfg, url) {
+  let form;
+  try { form = await request.formData(); } catch { throw new PublicError('Invalid form data', 400); }
+  await requireAdmin(request, cfg, form);
   const action = String(form.get('action') || '');
   const id = String(form.get('id') || '').trim();
+  const ip = clientIP(request);
   try {
-    if (action === 'approve') await approveOrder(db, id);
-    else if (action === 'reject') await rejectOrder(db, id);
-    else throw new PublicError('Invalid action', 400);
+    if (action === 'approve') {
+      const { order } = await approveOrder(db, id);
+      await auditLog(db, 'approve', order?.uuid || '', 'order ' + id + ' approved', ip);
+    } else if (action === 'reject') {
+      await rejectOrder(db, id);
+      await auditLog(db, 'reject', '', 'order ' + id + ' rejected', ip);
+    } else throw new PublicError('Invalid action', 400);
   } catch (error) { throw storageError(error); }
   return redirect303(url.pathname);
 }
@@ -844,7 +1306,9 @@ function openTunnel(request, cfg, db, ctx) {
   // The tunnel URL carries no UUID, so the account is resolved from the VLESS
   // header the first time consume() has 17+ bytes. effCfg/ledger are set then;
   // until that point authorize() refuses and stop() skips the flush.
-  let account = null, effCfg = cfg, ledger = null;
+  // connId tracks this tunnel in the `connections` table for buyers (owner
+  // exempt); lastSeenUpdate throttles the keep-alive write to once a minute.
+  let account = null, effCfg = cfg, ledger = null, connId = null, lastSeenUpdate = 0;
   function stop(code = 1000, reason = 'Connection closed') {
     if (stopped) return;
     stopped = true;
@@ -854,6 +1318,9 @@ function openTunnel(request, cfg, db, ctx) {
     // connection is already stopping, and the timer flush is the path that
     // surfaces a mid-connection D1 failure.
     if (ledger) { try { ledger.clearTimer(); keep(ledger.flush().catch(() => {})); } catch {} }
+    // Drop this tunnel's connection row (best-effort; a stale row expires
+    // on its own when the next connection for this user registers).
+    if (connId && account) { try { keep(removeConnection(db, account.uuid, connId)); } catch {} }
     try { abort.abort(); } catch {}
     try {
       if (socket && typeof socket.close === 'function') void Promise.resolve(socket.close()).catch(() => {});
@@ -887,6 +1354,12 @@ function openTunnel(request, cfg, db, ctx) {
     await ledger.authorize(n);
     if (stopped || Date.now() >= effCfg.expires) throw new PublicError('Subscription expired or connection closed');
     touch();
+    // Keep the connection row alive (at most once a minute) so the
+    // concurrent-connection count does not drop a live tunnel.
+    if (connId && account && Date.now() - lastSeenUpdate > 60000) {
+      lastSeenUpdate = Date.now();
+      keep(refreshConnectionSeen(db, account.uuid, connId));
+    }
   }
   async function send(data, dns = false) {
     for (let p = 0; p < data.length; p += CHUNK) {
@@ -979,17 +1452,33 @@ function openTunnel(request, cfg, db, ctx) {
         if (header.length < 17) { if (header.length > 1024) throw new PublicError('Header too large'); return; }
         let resolved;
         try { resolved = await resolveAccount(db, cfg, uuidFromHeader(header)); } catch (error) { throw storageError(error); }
-        if (!resolved) throw new PublicError('Invalid user', 403);
+        if (!resolved) {
+          await auditLog(db, 'bad_uuid', uuidFromHeader(header) || '', 'invalid VLESS user', clientIP(request), clientIP(request));
+          throw new PublicError('Invalid user', 403);
+        }
         if (resolved.status !== 'active') throw new PublicError('Account disabled', 403);
         const usage = accountUsage(resolved);
         if (usage.expired) throw new PublicError('Subscription expired', 403);
-        if (usage.exhausted) throw new PublicError('Quota exhausted', 403);
+        if (usage.exhausted) {
+          await auditLog(db, 'quota_block', resolved.uuid, 'quota exhausted at connect', clientIP(request), resolved.uuid);
+          throw new PublicError('Quota exhausted', 403);
+        }
         account = resolved;
         effCfg = effectiveConfig(cfg, account);
         // Batched billing for this connection; a timer-flush failure (e.g. D1
         // outage) closes the tunnel instead of letting traffic run unaccounted.
         ledger = new UsageLedger(db, effCfg, account.used, { onFlushError: error => fail(error) });
         scheduleExpiry();
+        if (account.source === 'user') {
+          // Concurrent-connection limit (owner exempt). Throws 403 when
+          // at/over the limit; a missing table or D1 error returns null and
+          // the tunnel proceeds untracked, so the limit never breaks a
+          // connection.
+          connId = await registerConnection(db, account.uuid, cfg.maxConnections);
+          if (connId) lastSeenUpdate = Date.now();
+          await recordUsageMark(db, account.uuid, account.used);
+          await recordIpBinding(db, account.uuid, clientIP(request), clientCountry(request));
+        }
       }
       destination = parseVless(header, effCfg.uuid);
       if (!destination) { if (header.length > 1024) throw new PublicError('Header too large'); return; }
@@ -1293,7 +1782,7 @@ export function qrToSVG(text, px = 160) {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${px}" height="${px}" viewBox="0 0 ${total} ${total}" shape-rendering="crispEdges"><rect width="${total}" height="${total}" fill="#fff"/><path d="${path}" fill="#000"/></svg>`;
 }
 
-function renderPage(cfg, usage, origin, displayNodes, statusOverride = null) {
+function renderPage(cfg, usage, origin, displayNodes, statusOverride = null, account = null) {
   const nonce = crypto.randomUUID().replaceAll('-', '');
   const e = escapeHTML;
   const status = statusOverride || (usage.expired ? '已到期' : usage.exhausted ? '流量已用尽' : '可用');
@@ -1311,9 +1800,10 @@ function renderPage(cfg, usage, origin, displayNodes, statusOverride = null) {
   <style nonce="${nonce}">*{box-sizing:border-box}body{font:16px/1.6 system-ui;margin:0;background:#f2f5f9;color:#172437}main{max-width:850px;margin:40px auto;padding:24px}section{background:white;padding:24px;border-radius:16px;margin:18px 0}h1{margin:0}small{color:#526273}label{display:block;margin-top:16px}input{width:calc(100% - 80px);padding:10px;border:1px solid #bcc8d7;border-radius:6px}button{margin-left:8px;padding:10px;border:0;border-radius:6px;background:#145ad3;color:white;cursor:pointer}progress{width:100%;height:18px}#notice{min-height:26px}details{margin:8px 0}summary{cursor:pointer;color:#145ad3}details img{display:block;margin:10px 0}</style></head>
   <body><main><h1>${e(cfg.country)} · ${status}</h1><section><strong>剩余 ${(usage.remaining / GIB).toFixed(2)} GiB / ${(cfg.total / GIB).toFixed(2)} GiB</strong><progress max="${Math.max(cfg.total,1)}" value="${Math.min(usage.used,cfg.total)}"></progress><p>剩余 ${usage.remainingDays.toFixed(1)} 天 · 到期 ${e(new Date(cfg.expires).toISOString())}</p><small>额度统计上传与下载的有效载荷。请保管好这些链接；其中包含连接凭据。国家名称仅为标签。</small></section>
   <section><h2>订阅与节点</h2>${subFields.map(([name,value,target],i) => `<label for="link-${i}">${e(name)}</label><input id="link-${i}" readonly value="${e(value)}"><button data-copy="link-${i}">复制</button>${qr(target)}`).join('')}${uriFields.map(([name,value],i) => `<label for="uri-${i}">${e(name)}</label><input id="uri-${i}" readonly value="${e(value)}"><button data-copy="uri-${i}">复制</button>`).join('')}<p id="notice" role="status"></p></section>
-  <section><h2>单节点订阅</h2><small>每个节点单独订阅；剩余流量与到期日见上方及订阅标题。</small>${nodeFields.map((f,i) => `<label for="nsub-${i}">${e(f.name)} · 订阅</label><input id="nsub-${i}" readonly value="${e(f.sub)}"><button data-copy="nsub-${i}">复制</button>${qr(f.target)}<label for="nuri-${i}">${e(f.name)} · 节点</label><input id="nuri-${i}" readonly value="${e(f.uri)}"><button data-copy="nuri-${i}">复制</button>`).join('')}</section></main>
+  <section><h2>单节点订阅</h2><small>每个节点单独订阅；剩余流量与到期日见上方及订阅标题。</small>${nodeFields.map((f,i) => `<label for="nsub-${i}">${e(f.name)} · 订阅</label><input id="nsub-${i}" readonly value="${e(f.sub)}"><button data-copy="nsub-${i}">复制</button>${qr(f.target)}<label for="nuri-${i}">${e(f.name)} · 节点</label><input id="nuri-${i}" readonly value="${e(f.uri)}"><button data-copy="nuri-${i}">复制</button>`).join('')}</section>
+  ${account?.source === 'user' ? `<section><h2>轮换 UUID</h2><p><small>怀疑 UUID 泄露时可以自己轮换一次，旧 UUID 立即失效，新 UUID 会显示在下一页。${cfg.rotateIntervalDays} 天内只能轮换一次。</small></p><form method="post" action="${e(origin + '/' + cfg.uuid + '/rotate')}"><button type="submit">轮换我的 UUID</button></form></section>` : ''}</main>
   <script nonce="${nonce}">document.addEventListener('click',async event=>{const id=event.target.dataset.copy;if(!id)return;const input=document.getElementById(id);try{await navigator.clipboard.writeText(input.value);document.getElementById('notice').textContent='已复制';}catch{input.focus();input.select();document.getElementById('notice').textContent='请按 Ctrl+C 复制';}});</script></body></html>`;
-  return response(html, 200, 'text/html; charset=utf-8', { 'Content-Security-Policy': `default-src 'none'; img-src 'self'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'` });
+  return response(html, 200, 'text/html; charset=utf-8', { 'Content-Security-Policy': `default-src 'none'; img-src 'self'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'` });
 }
 
 const COUNTRY_MAP = {

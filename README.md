@@ -49,9 +49,16 @@ After publishing, open `https://<your-domain>/<your-UUID>` on the Worker's real 
 | `ip1`…`ip13` | No | Entry address per node slot; original script defaults are kept. Use a domain or IP you have verified. |
 | `pt1`…`pt13` | No | Port per node slot. TLS is bound to the slot (1–7 non-TLS, 8–13 TLS); changing a port does not change its TLS type. |
 | `NODES` | No | Configurable node list; entries separated by newlines, commas, or semicolons, each `host:port#country` (port defaults to 443, country to the `COUNTRY` label; IPv6 must be bracketed, e.g. `[2001:db8::1]:443`). Names are numbered within each country label. When unset, the 13 `ip1`…`ip13` / `pt1`…`pt13` defaults are used. Each node also carries its 2-letter country code, which is what buyer country filtering uses. |
-| `PLANS` | No | Purchase plans as a JSON array of `{label, traffic_gb, days, price_cny}`. Default is 轻量 100G/30 days ¥9, 标准 200G/30 days ¥16, 大流量 500G/30 days ¥29. Country does not change the price. |
+| `PLANS` | No | Purchase plans as a JSON array of `{label, traffic_gb, days, price_cny}`. Default is 7 tiers: 日卡 10G/1 day ¥3, 周卡 50G/7 days ¥6, 轻量 100G/30 days ¥9, 标准 200G/30 days ¥16, 大流量 500G/30 days ¥29, 季卡 300G/90 days ¥26, 年卡 1000G/365 days ¥89. Country does not change the price. |
 | `PAY_QR_URL` | No | URL of the 收款码 (payment QR) image shown on `/buy`. Empty means no QR has been uploaded yet and the page shows a placeholder instead of a broken image. Must be an `http(s)` URL. |
 | `TLS_ONLY` | No | `true` makes all subscriptions TLS-only; default `false` keeps all node subscriptions. |
+| `MAX_CONNECTIONS` | No | Concurrent tunnels allowed per buyer UUID; default `3`. Owner UUID is exempt. Best-effort (not exact): tracked in D1 with a ~3 min expiry, so a dead isolate can briefly leave a stale slot. |
+| `ADMIN` | No | Admin second password (plain text). When set, admin pages need the owner UUID **and** this password (login form sets a session cookie; POST actions also accept it as a form field). When unset, the owner UUID alone is enough. |
+| `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET_KEY` | No | Cloudflare Turnstile keys for `/buy` order submit. When unset, no human verification (current behaviour). When set, the `/buy` form shows the widget and the token is verified server-side before the order is created. |
+| `ORDER_LIMIT` / `ORDER_WINDOW_MS` | No | `/buy` order rate limit per IP: default `5` orders per `3600000` ms (1 hour). Returns 429 when exceeded. |
+| `SUB_FETCH_LIMIT` / `SUB_FETCH_WINDOW_MS` | No | Subscription-fetch rate limit per UUID: default `48` fetches per `86400000` ms (24 h). The status page, `/usage` and QR are not counted. Returns 429 when exceeded. |
+| `ROTATE_INTERVAL_DAYS` | No | Buyer self-service UUID rotation interval: default `30` days. |
+| `SPIKE_THRESHOLD` / `SPIKE_WINDOW_MS` | No | Usage-spike flag: default `0.5` (50% of quota) burned within `86400000` ms (24 h) flags the buyer in admin for manual review. A value above 1 is read as a percent (50 = 50%). Flag only, never auto-disables. |
 
 Default entries are carried over from the original configuration and are not speed-tested or guaranteed reachable. Do not treat a country label as evidence of the exit region.
 
@@ -79,12 +86,29 @@ Subscription links contain connection credentials — share them only with peopl
 
 ## Commercial model (lightweight)
 
-- **Plans** (default, configurable via `PLANS`): 轻量 100G / 30 days — ¥9; 标准 200G / 30 days — ¥16; 大流量 500G / 30 days — ¥29. All are monthly: traffic and expiry start at activation. Country does not change the price.
+- **Plans** (default, configurable via `PLANS`): 日卡 10G / 1 day — ¥3; 周卡 50G / 7 days — ¥6; 轻量 100G / 30 days — ¥9; 标准 200G / 30 days — ¥16; 大流量 500G / 30 days — ¥29; 季卡 300G / 90 days — ¥26; 年卡 1000G / 365 days — ¥89. Traffic and expiry start at activation. Country does not change the price.
 - **Flow**: the buyer opens `/buy`, picks a plan and a country, scans the merchant's 收款码 (`PAY_QR_URL`; a placeholder is shown until the merchant uploads one), optionally enters the payment transaction number, and clicks 我已付款. That creates a pending order (`orders` table) and redirects to `/order/<id>`, which only the holder of that order id can use to see the subscription.
 - **Approval is manual**: the owner opens `/UUID/admin/orders` and approves the order after confirming the payment. Approval generates the buyer's UUID, inserts their `users` row (quota = plan traffic, expiry = approval time + plan days, country = order country), and marks the order active. Approving twice provisions only once. Rejecting marks the order rejected.
 - **Per-buyer behaviour**: a buyer's subscription endpoints (`/ty`, `/cl`, `/sb` and the TLS variants) and single-node endpoints (`/n1`…`/nN`) only include nodes of their country; numbering follows the filtered list. Their status page and node names show their own remaining traffic and expiry. The owner UUID is unaffected and still sees all nodes with the global quota.
 - **Payment is semi-automatic in this version**: the 收款码 is a static image the merchant uploads; there is no WeChat/Alipay merchant API, no webhook, and no automatic payment confirmation. Merchant auto-confirm is the next step and needs merchant accounts plus API credentials.
 - **Caveats**: the order id is the only credential for `/order/<id>` — treat it as a private link. A country is only offered on `/buy` when at least one node in `NODES` resolves to that country code; with the 13 default nodes (all one country) only that country is offered.
+
+## Security additions
+
+All of these degrade gracefully when their env vars are unset (current behaviour is kept); setting a var only tightens things. No TOTP.
+
+- **Concurrent-connection limit** (`MAX_CONNECTIONS`, default 3, owner exempt): a buyer's live tunnels are tracked in D1 (`connections` table) with a ~3 min expiry and a keep-alive refresh at most once a minute while data flows. Best-effort, not exact real-time counting. A 4th connection is closed with 1008. If the table is missing the tunnel proceeds untracked, so the limit never breaks a connection.
+- **Admin UUID rotation**: `/UUID/admin/users` has a 轮换UUID button per buyer. The old UUID is void immediately and a new one is shown once for the admin to pass on. The users row, orders, IP binding and usage marks all move to the new UUID.
+- **Buyer self-service rotation**: a buyer can rotate their own UUID from their status page (POST `/UUID/rotate`), at most once per `ROTATE_INTERVAL_DAYS` (default 30) and a few attempts per hour. The owner UUID cannot rotate here.
+- **Admin disable / enable**: `/UUID/admin/users` can disable a buyer (subscription and tunnel both block) and re-enable them.
+- **`/buy` order rate limiting** (`ORDER_LIMIT` / `ORDER_WINDOW_MS`): per-IP cap, 429 when exceeded.
+- **Admin second password** (`ADMIN`): when set, admin needs the owner UUID and this password. A login form at `/UUID/admin/login` sets an HttpOnly session cookie (SHA-256 of password + owner UUID); POST actions also accept the password as a form field. Never in a URL.
+- **Subscription-fetch rate limiting** (`SUB_FETCH_LIMIT` / `SUB_FETCH_WINDOW_MS`): per-UUID cap. Status page, `/usage` and QR are not counted.
+- **Turnstile** (`TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET_KEY`): when set, the `/buy` payment form shows the widget and the token is verified server-side before the order is created. When unset, verification is skipped.
+- **Usage-spike flag** (`SPIKE_THRESHOLD` / `SPIKE_WINDOW_MS`): buyers who burn ≥50% of quota within 24 h (hourly usage snapshots in `usage_marks`) are flagged 用量激增 in the admin users list. Flag only, never auto-disables.
+- **IP/region binding**: the IP + country a buyer first connects from is recorded (`user_meta`); a later country change is flagged IP/地区变化 in admin. Flag only, never blocks — a bare IP change inside one country is normal and is shown but does not flag.
+- **Audit log** (`audit_log` table, listed at `/UUID/admin/audit`): admin actions (approve, reject, rotate, self_rotate, disable, enable) and security events (bad UUID guesses, quota blocks). Security events are throttled to one row per (kind, key) per hour. Prune old rows periodically; the worker never deletes from this table.
+- **Dashboard-level (not code, still to set up in Cloudflare)**: WAF rate-limiting rules on the zone, and Cloudflare Access protecting the admin path.
 
 ## Quota and billing model
 
