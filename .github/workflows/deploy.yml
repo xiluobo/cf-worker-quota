@@ -2,6 +2,17 @@ name: Deploy existing Cloudflare Worker
 on:
   push:
     branches: [main]
+    # Docs-only changes (README*, LICENSE, DESKTOP-VERSION.md, reference/)
+    # must not redeploy the Worker. Only code paths run this workflow.
+    paths:
+      - 'worker.js'
+      - 'tests/**'
+      - 'schema.sql'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tsconfig.json'
+      - 'scripts/**'
+      - '.github/workflows/**'
   workflow_dispatch:
 
 permissions:
