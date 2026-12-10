@@ -15,23 +15,44 @@ class D1 {
   constructor() {
     this.sqlite = new DatabaseSync(':memory:');
     this.sqlite.exec('CREATE TABLE traffic(uuid TEXT PRIMARY KEY,used_bytes INTEGER DEFAULT 0,updated_at INTEGER)');
+    this.sqlite.exec(`CREATE TABLE users(uuid TEXT PRIMARY KEY,total_bytes INTEGER NOT NULL,used_bytes INTEGER NOT NULL DEFAULT 0,expires_ms INTEGER NOT NULL,country TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'active',created_ms INTEGER NOT NULL,note TEXT NOT NULL DEFAULT '')`);
+    this.sqlite.exec(`CREATE TABLE orders(id TEXT PRIMARY KEY,plan_label TEXT NOT NULL,traffic_gb REAL NOT NULL,days INTEGER NOT NULL,price_cny REAL NOT NULL,amount_cny REAL NOT NULL,country TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',buyer_txn TEXT NOT NULL DEFAULT '',created_ms INTEGER NOT NULL,activated_ms INTEGER,uuid TEXT)`);
     this.calls = 0;
   }
   withSession() { return this; }
   prepare(sql) {
     const stmt = this.sqlite.prepare(sql);
-    return { bind: (...args) => ({ first: async () => { this.calls++; return stmt.get(...args) || null; } }) };
+    return { bind: (...args) => ({
+      first: async () => { this.calls++; return stmt.get(...args) || null; },
+      all: async () => { this.calls++; return { results: stmt.all(...args) }; }
+    }) };
   }
   used(uuid = UUID) { return this.sqlite.prepare('SELECT used_bytes FROM traffic WHERE uuid=?').get(uuid)?.used_bytes || 0; }
+  userUsed(uuid) { return this.sqlite.prepare('SELECT used_bytes FROM users WHERE uuid=?').get(uuid)?.used_bytes || 0; }
+  userCount() { return this.sqlite.prepare('SELECT COUNT(*) AS n FROM users').get().n; }
 }
 function env(extra = {}) { return { UUID, TOTAL_TRAFFIC: '1', EXPIRE_DATE: '2099-12-31', D1: new D1(), ...extra }; }
 function context() { return { promises: [], waitUntil(p) { this.promises.push(p); } }; }
+// A buyer row in the users table. totalGb / days are relative to now.
+function addUser(e, uuid, { totalGb = 1, days = 30, country = '', status = 'active' } = {}) {
+  e.D1.sqlite.prepare('INSERT INTO users(uuid,total_bytes,used_bytes,expires_ms,country,status,created_ms,note) VALUES(?,?,?,?,?,?,?,?)')
+    .run(uuid, totalGb * 1024 ** 3, 0, Date.now() + days * 86400000, country, status, Date.now(), 'test');
+  return uuid;
+}
+const USER1 = '33333333-3333-4333-8333-333333333333';
+const USER2 = '44444444-4444-4444-8444-444444444444';
 function packet(uuid = UUID, payload = [], command = 1, address = [1, 1, 2, 3, 4], port = 443) {
   const id = Buffer.from(uuid.replaceAll('-', ''), 'hex');
   return Uint8Array.from([0, ...id, 0, command, port >> 8, port & 255, ...address, ...payload]);
 }
 async function request(e, suffix = '', options = {}) {
   return worker.fetch(new Request('https://worker.example/' + (e.UUID || UUID) + suffix, options), e, context());
+}
+async function publicRequest(e, path, options = {}) {
+  return worker.fetch(new Request('https://worker.example' + path, options), e, context());
+}
+function formPost(fields) {
+  return { method: 'POST', body: new URLSearchParams(fields) };
 }
 
 test('single-node subscriptions n1-n13 carry remaining traffic and expiry in names', async () => {
@@ -66,12 +87,12 @@ test('NODES parses a configurable node list with per-country names', async () =>
   assert.deepEqual(mod.parseNodeList('  ', fb), []);
   const nodes = mod.parseNodeList('www.visa.com.sg:80#SG, www.visa.com.tw:443#台湾, 104.16.0.1:443#US\nwww.visa.com.br:8443#BR; www.visa.com:80', fb);
   assert.equal(nodes.length, 5);
-  assert.deepEqual(nodes[0], { host: 'www.visa.com.sg', port: 80, tls: false, name: '新加坡🇸🇬-1' });
-  assert.deepEqual(nodes[1], { host: 'www.visa.com.tw', port: 443, tls: true, name: '台湾🇹🇼-1' });
-  assert.deepEqual(nodes[2], { host: '104.16.0.1', port: 443, tls: true, name: '美国🇺🇸-1' });
-  assert.deepEqual(nodes[3], { host: 'www.visa.com.br', port: 8443, tls: true, name: '巴西🇧🇷-1' });
-  assert.deepEqual(nodes[4], { host: 'www.visa.com', port: 80, tls: false, name: '美国🇺🇸-2' });
-  assert.deepEqual(mod.parseNodeList('[2001:db8::1]:443#JP', fb)[0], { host: '2001:db8::1', port: 443, tls: true, name: '日本🇯🇵-1' });
+  assert.deepEqual(nodes[0], { host: 'www.visa.com.sg', port: 80, tls: false, name: '新加坡🇸🇬-1', country: 'SG' });
+  assert.deepEqual(nodes[1], { host: 'www.visa.com.tw', port: 443, tls: true, name: '台湾🇹🇼-1', country: 'TW' });
+  assert.deepEqual(nodes[2], { host: '104.16.0.1', port: 443, tls: true, name: '美国🇺🇸-1', country: 'US' });
+  assert.deepEqual(nodes[3], { host: 'www.visa.com.br', port: 8443, tls: true, name: '巴西🇧🇷-1', country: 'BR' });
+  assert.deepEqual(nodes[4], { host: 'www.visa.com', port: 80, tls: false, name: '美国🇺🇸-2', country: 'US' });
+  assert.deepEqual(mod.parseNodeList('[2001:db8::1]:443#JP', fb)[0], { host: '2001:db8::1', port: 443, tls: true, name: '日本🇯🇵-1', country: 'JP' });
   assert.equal(mod.parseNodeList('example.com#🇰🇷', fb)[0].name, '韩国🇰🇷-1');
   assert.equal(mod.parseNodeList('example.com#MT', fb)[0].name, '马耳他🇲🇹-1');
   assert.equal(mod.parseNodeList('example.com', fb)[0].port, 443);
@@ -301,8 +322,24 @@ test('quota blocks payload BEFORE socket write and rejects new connections', asy
   assert.equal(ws.code, 1008); assert.equal(e.D1.used(), 0); assert.equal(ws.sent.length, 0);
   await Promise.allSettled(ctx.promises);
   e.D1.sqlite.prepare('INSERT INTO traffic VALUES(?,?,?)').run(UUID, 2, 0);
-  assert.equal((await tunnel(e)).res.status, 403);
-  assert.equal((await tunnel(env({ EXPIRE_DATE: '2000-01-01' }))).res.status, 403);
+  // The upgrade carries no UUID, so it is accepted; the block happens when the
+  // first packet reveals the exhausted owner's UUID. A buyer with quota is
+  // unaffected by the owner's exhaustion.
+  const blocked = await tunnel(e);
+  assert.equal(blocked.res.status, 101, 'upgrade has no UUID yet, so it is accepted');
+  blocked.ws.receive(packet(UUID, [1,2,3])); await until(() => blocked.ws.readyState === 3);
+  assert.equal(blocked.ws.code, 1008); assert.equal(e.D1.used(), 2, 'nothing new was charged');
+  await Promise.allSettled(blocked.ctx.promises);
+  addUser(e, USER1, { totalGb: 1 });
+  const buyer = await tunnel(e);
+  buyer.ws.receive(packet(USER1, [1,2,3])); await until(() => buyer.ws.sent.length === 1);
+  assert.deepEqual([...buyer.ws.sent[0]], [0,0,1,2,3]);
+  buyer.ws.close(); await Promise.allSettled(buyer.ctx.promises);
+  assert.equal(e.D1.userUsed(USER1), 6, 'buyer upload + echo are billed to the buyer row only');
+  assert.equal(e.D1.used(), 2, 'owner usage untouched');
+  const expired = await tunnel(env({ EXPIRE_DATE: '2000-01-01' }));
+  expired.ws.receive(packet(UUID, [1])); await until(() => expired.ws.readyState === 3);
+  assert.equal(expired.ws.code, 1008);
 });
 
 test('existing connections expire and wrong users never connect upstream', async () => {
@@ -396,4 +433,160 @@ test('HEAD does not open a tunnel or return a body; logs redact UUIDs', async ()
     assert.equal(await boom.text(), 'Service temporarily unavailable');
   } finally { console.error = original; }
   assert.ok(errors.some(line => line.includes('request_failed') && line.includes('<uuid>') && !line.includes(UUID)));
+});
+
+test('PLANS parses defaults and custom JSON; PAY_QR_URL must be http(s)', () => {
+  assert.deepEqual(mod.parsePlans(''), mod.DEFAULT_PLANS);
+  assert.deepEqual(mod.parsePlans(''), [
+    { label: '轻量', traffic_gb: 100, days: 30, price_cny: 9 },
+    { label: '标准', traffic_gb: 200, days: 30, price_cny: 16 },
+    { label: '大流量', traffic_gb: 500, days: 30, price_cny: 29 }
+  ]);
+  assert.deepEqual(mod.parsePlans('[{"label":"测试","traffic_gb":50,"days":7,"price_cny":5}]'),
+    [{ label: '测试', traffic_gb: 50, days: 7, price_cny: 5 }]);
+  for (const bad of ['not json', '[]', '[{"label":"x"}]', '[{"label":"x","traffic_gb":0,"days":30,"price_cny":1}]',
+    '[{"label":"x","traffic_gb":10,"days":0,"price_cny":1}]', '[{"label":"x","traffic_gb":10,"days":30,"price_cny":-1}]'])
+    assert.throws(() => mod.parsePlans(bad), 'PLANS: ' + bad);
+  assert.equal(mod.readConfig(env()).plans, mod.DEFAULT_PLANS);
+  assert.equal(mod.readConfig(env({ PAY_QR_URL: 'https://example.com/pay.png' })).payQrUrl, 'https://example.com/pay.png');
+  assert.equal(mod.readConfig(env()).payQrUrl, '');
+  for (const bad of ['javascript:alert(1)', 'ftp://example.com/q.png', 'example.com/q.png'])
+    assert.throws(() => mod.readConfig(env({ PAY_QR_URL: bad })), 'PAY_QR_URL: ' + bad);
+});
+
+test('multi-user auth: buyer served, unknown 404, disabled/expired blocked, owner unchanged', async () => {
+  const e = env();
+  addUser(e, USER1, { totalGb: 2, days: 30 });
+  addUser(e, USER2, { totalGb: 1, status: 'disabled' });
+  addUser(e, UUID2, { totalGb: 1, days: -1 });
+  const usage = await (await request(e, '/usage', {})).json();
+  assert.equal(usage.total, 1024 ** 3, 'owner quota unchanged');
+  const buyerUsage = await (await worker.fetch(new Request('https://worker.example/' + USER1 + '/usage'), e, context())).json();
+  assert.equal(buyerUsage.total, 2 * 1024 ** 3);
+  assert.equal(buyerUsage.used, 0);
+  const ty = await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty'), e, context());
+  assert.equal(ty.status, 200);
+  const links = Buffer.from(await ty.text(), 'base64').toString('utf8');
+  assert.ok(links.includes(USER1), 'subscription links carry the buyer UUID');
+  assert.ok(!links.includes(UUID), 'buyer subscription never carries the owner UUID');
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + '55555555-5555-4555-8555-555555555555' + '/usage'), e, context())).status, 404);
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER2 + '/ty'), e, context())).status, 403);
+  assert.match(await (await worker.fetch(new Request('https://worker.example/' + USER2 + '/ty'), e, context())).text(), /disabled/i);
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER2 + '/usage'), e, context())).status, 200, 'disabled usage stays inspectable');
+  assert.match(await (await worker.fetch(new Request('https://worker.example/' + USER2), e, context())).text(), /已停用/);
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + UUID2 + '/ty'), e, context())).status, 403);
+  assert.match(await (await worker.fetch(new Request('https://worker.example/' + UUID2 + '/ty'), e, context())).text(), /expired/i);
+});
+
+test('per-user quota isolation: charging one buyer never touches others or the owner', async () => {
+  const e = env();
+  addUser(e, USER1, { totalGb: 1 });
+  addUser(e, USER2, { totalGb: 1 });
+  const cfg1 = { ...mod.readConfig(e), uuid: USER1, total: 1024 ** 3, expires: Date.now() + 86400000, table: 'users' };
+  const cfg2 = { ...mod.readConfig(e), uuid: USER2, total: 1024 ** 3, expires: Date.now() + 86400000, table: 'users' };
+  await mod.charge(e.D1, cfg1, 100);
+  assert.equal(e.D1.userUsed(USER1), 100);
+  assert.equal(e.D1.userUsed(USER2), 0);
+  assert.equal(e.D1.used(), 0, 'owner traffic untouched');
+  await mod.charge(e.D1, cfg1, 1024 ** 3 - 100);
+  assert.equal(e.D1.userUsed(USER1), 1024 ** 3);
+  await assert.rejects(() => mod.charge(e.D1, cfg1, 1), /Quota/);
+  await mod.charge(e.D1, cfg2, 1);
+  assert.equal(e.D1.userUsed(USER2), 1, 'the other buyer is unaffected by the first hitting the cap');
+  const buyerUsage = await (await worker.fetch(new Request('https://worker.example/' + USER1 + '/usage'), e, context())).json();
+  assert.equal(buyerUsage.used, 1024 ** 3);
+  assert.equal(buyerUsage.exhausted, true);
+});
+
+test('country filtering: buyer sees only their country nodes', async () => {
+  const e = env({ NODES: 'www.visa.com.sg:80#SG,www.visa.com.tw:443#TW,www.visa.com.sg:443#SG' });
+  addUser(e, USER1, { country: 'SG' });
+  const res = await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty'), e, context());
+  assert.equal(res.status, 200);
+  const links = Buffer.from(await res.text(), 'base64').toString('utf8').split('\n');
+  assert.equal(links.length, 2, 'only the two SG nodes');
+  for (const link of links) {
+    const name = decodeURIComponent(new URL(link).hash.slice(1));
+    assert.ok(name.startsWith('新加坡🇸🇬-'), 'SG node: ' + name);
+  }
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/n1'), e, context())).status, 200);
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/n2'), e, context())).status, 200);
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/n3'), e, context())).status, 404, 'no third node for this buyer');
+  const pty = await worker.fetch(new Request('https://worker.example/' + USER1 + '/pty'), e, context());
+  assert.equal(Buffer.from(await pty.text(), 'base64').toString('utf8').split('\n').length, 1, 'TLS-only: only SG-2');
+  const cl = JSON.parse(await (await worker.fetch(new Request('https://worker.example/' + USER1 + '/cl'), e, context())).text());
+  assert.equal(cl.proxies.length, 2);
+  const page = await (await worker.fetch(new Request('https://worker.example/' + USER1), e, context())).text();
+  assert.ok(page.includes('新加坡🇸🇬')); assert.ok(!page.includes('台湾🇹🇼'), 'status page lists only the buyer nodes');
+  const ownerTy = await request(e, '/ty');
+  assert.equal(Buffer.from(await ownerTy.text(), 'base64').toString('utf8').split('\n').length, 3, 'owner still sees all nodes');
+});
+
+test('/buy shows default plans and the 收款码 placeholder; with PAY_QR_URL it shows the image', async () => {
+  const e = env({ NODES: 'www.visa.com.sg:80#SG,www.visa.com.tw:443#TW' });
+  const html = await (await publicRequest(e, '/buy')).text();
+  assert.equal((await publicRequest(e, '/buy')).status, 200);
+  for (const text of ['轻量', '标准', '大流量', '100G', '200G', '500G', '¥9', '¥16', '¥29', '新加坡🇸🇬', '台湾🇹🇼']) assert.ok(html.includes(text), 'buy page shows: ' + text);
+  const step2 = await (await publicRequest(e, '/buy?plan=0&country=SG')).text();
+  assert.ok(step2.includes('收款码待商家上传'), 'no PAY_QR_URL means a clear placeholder');
+  assert.ok(!step2.includes('<img'), 'no broken image without PAY_QR_URL');
+  assert.ok(step2.includes('我已付款') && step2.includes('¥9'), 'step 2 shows the amount and the paid button');
+  const withQr = await (await publicRequest(env({ NODES: 'www.visa.com.sg:80#SG', PAY_QR_URL: 'https://example.com/pay.png' }), '/buy?plan=0&country=SG')).text();
+  assert.ok(withQr.includes('https://example.com/pay.png'), 'step 2 shows the merchant QR image');
+  assert.ok(withQr.includes('¥9'), 'step 2 shows the amount');
+  assert.ok(withQr.includes('我已付款'));
+  assert.equal((await publicRequest(e, '/buy?plan=99&country=SG')).status, 200, 'bad plan falls back to the picker');
+});
+
+test('order flow: create, pending page, admin approve provisions once, reject', async () => {
+  const e = env({ NODES: 'www.visa.com.sg:80#SG,www.visa.com.tw:443#TW' });
+  const created = await publicRequest(e, '/buy/order', formPost({ plan: '1', country: 'SG', buyer_txn: 'WX123456' }));
+  assert.equal(created.status, 303);
+  const location = created.headers.get('Location');
+  assert.match(location, /^\/order\/ORD-[0-9A-F]{10}$/);
+  const orderId = location.slice('/order/'.length);
+  const pending = await (await publicRequest(e, '/order/' + orderId)).text();
+  assert.ok(pending.includes('等待商家确认收款'));
+  assert.ok(pending.includes('标准') && pending.includes('¥16') && pending.includes('新加坡🇸🇬') && pending.includes('WX123456'));
+  assert.ok(!pending.includes('vless://') && !pending.includes('/qr/'), 'pending page leaks no subscription');
+  assert.equal((await publicRequest(e, '/order/ORD-0000000000')).status, 404);
+  const list = await (await request(e, '/admin/orders')).text();
+  assert.ok(list.includes(orderId) && list.includes('WX123456') && list.includes('pending'));
+  const approved = await request(e, '/admin/orders', formPost({ action: 'approve', id: orderId }));
+  assert.equal(approved.status, 303);
+  const row = e.D1.sqlite.prepare('SELECT * FROM orders WHERE id=?').get(orderId);
+  assert.equal(row.status, 'active');
+  assert.ok(row.uuid && row.activated_ms);
+  assert.equal(e.D1.userCount(), 1);
+  const user = e.D1.sqlite.prepare('SELECT * FROM users WHERE uuid=?').get(row.uuid);
+  assert.equal(user.total_bytes, 200 * 1024 ** 3);
+  assert.equal(user.country, 'SG');
+  assert.equal(user.status, 'active');
+  assert.ok(Math.abs(user.expires_ms - (row.activated_ms + 30 * 86400000)) < 1000, 'expiry is 30 days from approval');
+  const active = await (await publicRequest(e, '/order/' + orderId)).text();
+  assert.ok(active.includes('已开通') && active.includes('/' + row.uuid + '/ty') && active.includes('/' + row.uuid + '/qr/ty'));
+  assert.ok(active.includes('新加坡🇸🇬-1'));
+  const again = await request(e, '/admin/orders', formPost({ action: 'approve', id: orderId }));
+  assert.equal(again.status, 303);
+  assert.equal(e.D1.userCount(), 1, 'approving twice provisions only once');
+  assert.equal(e.D1.sqlite.prepare('SELECT uuid FROM orders WHERE id=?').get(orderId).uuid, row.uuid, 'order UUID unchanged');
+  const second = await publicRequest(e, '/buy/order', formPost({ plan: '0', country: 'TW', buyer_txn: '' }));
+  const secondId = second.headers.get('Location').slice('/order/'.length);
+  assert.equal((await request(e, '/admin/orders', formPost({ action: 'reject', id: secondId }))).status, 303);
+  assert.equal(e.D1.sqlite.prepare('SELECT status FROM orders WHERE id=?').get(secondId).status, 'rejected');
+  assert.ok((await (await publicRequest(e, '/order/' + secondId)).text()).includes('订单未通过'));
+  assert.equal(e.D1.userCount(), 1, 'rejected order provisions nobody');
+  assert.equal((await request(e, '/admin/orders', formPost({ action: 'approve', id: 'ORD-0000000000' }))).status, 404);
+  assert.equal((await request(e, '/admin/orders', formPost({ action: 'bogus', id: orderId }))).status, 400);
+});
+
+test('admin users list is owner-only', async () => {
+  const e = env();
+  addUser(e, USER1, { totalGb: 2, country: 'SG' });
+  const list = await (await request(e, '/admin/users')).text();
+  assert.equal((await request(e, '/admin/users')).status, 200);
+  assert.ok(list.includes(USER1.slice(0, 8)) && list.includes('新加坡🇸🇬') && list.includes('2.00G'));
+  assert.ok(!list.includes(USER1), 'full buyer UUID is never shown in admin');
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/admin/users'), e, context())).status, 404);
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/admin/orders'), e, context())).status, 404);
 });
