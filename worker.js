@@ -31,6 +31,8 @@ const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const DEFAULT_HOSTS = ['www.visa.com', 'cis.visa.com', 'africa.visa.com', 'www.visa.com.sg', 'www.visaeurope.at', 'www.visa.com.mt', 'qa.visamiddleeast.com', 'usa.visa.com', 'myanmar.visa.com', 'www.visa.com.tw', 'www.visaeurope.ch', 'www.visa.com.br', 'www.visasoutheasteurope.com'];
 const DEFAULT_PORTS = [80, 8080, 8880, 2052, 2082, 2086, 2095, 443, 8443, 2053, 2083, 2087, 2096];
+// Ports that imply TLS for a configurable node entry (Cloudflare HTTPS ports).
+const TLS_PORTS = new Set([443, 8443, 2053, 2083, 2087, 2096]);
 const TYPES = new Set(['', 'ty', 'pty', 'cl', 'pcl', 'sb', 'psb', 'usage']);
 
 class PublicError extends Error {
@@ -72,6 +74,42 @@ export function expiryMs(value = '2027-12-31') {
   return t;
 }
 
+// Parse a configurable node list (NODES env var) into node entries.
+// Format: entries separated by newlines, commas, or semicolons; each entry is
+// `host:port#country` where port defaults to 443 and country (a code, Chinese
+// name, flag emoji, or mixed, as resolveCountry accepts) defaults to the
+// fallback country label. IPv6 must be bracketed, as in `[2001:db8::1]:443`.
+// Names are numbered within each country label.
+// Returns [] when unset/empty; throws PublicError (503) on a malformed entry.
+export function parseNodeList(input, fallbackCountry) {
+  const raw = String(input || '').trim();
+  if (!raw) return [];
+  const entries = raw.split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
+  const perCountry = new Map();
+  const nodes = [];
+  for (const entry of entries) {
+    const hash = entry.indexOf('#');
+    const addr = (hash >= 0 ? entry.slice(0, hash) : entry).trim();
+    const countryPart = hash >= 0 ? entry.slice(hash + 1).trim() : '';
+    if (!addr) throw new PublicError('Invalid NODES entry: ' + entry, 503);
+    const colon = addr.lastIndexOf(':');
+    let host = addr;
+    let port = 443;
+    if (colon > 0) {
+      host = addr.slice(0, colon);
+      const p = Number(addr.slice(colon + 1));
+      if (!Number.isInteger(p) || p < 1 || p > 65535) throw new PublicError('Invalid NODES port: ' + entry, 503);
+      port = p;
+    }
+    const info = countryPart ? resolveCountry(countryPart) : null;
+    const label = info ? (info.cn + info.flag) : fallbackCountry;
+    const n = (perCountry.get(label) || 0) + 1;
+    perCountry.set(label, n);
+    nodes.push({ host: validHost(host), port, tls: TLS_PORTS.has(port), name: label + '-' + n });
+  }
+  return nodes;
+}
+
 export function readConfig(env) {
   const uuid = String(env.uuid || env.UUID || '').trim().toLowerCase();
   if (!UUID_RE.test(uuid)) throw new PublicError('Configure one valid UUID v4 in UUID', 503);
@@ -81,11 +119,12 @@ export function readConfig(env) {
   const info = resolveCountry(env.COUNTRY || 'US');
   const country = (info.cn + info.flag).slice(0, 100);
   const tlsOnly = String(env.TLS_ONLY ?? 'false').toLowerCase() === 'true';
+  const configuredNodes = parseNodeList(env.NODES, country);
   return Object.freeze({
     uuid, total, expires: expiryMs(env.EXPIRE_DATE), country, tlsOnly,
     proxy: parseEndpoint(env.proxyip),
     cdnip: validHost(env.cdnip || 'www.visa.com.sg'),
-    nodes: DEFAULT_HOSTS.map((h, i) => ({
+    nodes: configuredNodes.length ? configuredNodes : DEFAULT_HOSTS.map((h, i) => ({
       host: validHost(env['ip' + (i + 1)] || h), port: portNumber(env['pt' + (i + 1)] || DEFAULT_PORTS[i]),
       tls: i >= 7, name: country + '-' + (i + 1)
     }))
@@ -133,12 +172,12 @@ export function withDisplayNames(nodes) {
   return nodes.map(n => ({ ...n, name: displayName(n) }));
 }
 
-// Single-node subscription routes: n1..n13 map to node indexes 0..12.
-export function parseSingleNode(kind) {
+// Single-node subscription routes: n1..nN map to node indexes 0..N-1 (N = node count).
+export function parseSingleNode(kind, count = DEFAULT_HOSTS.length) {
   const m = /^n(\d+)$/.exec(kind || '');
   if (!m) return -1;
   const i = Number(m[1]);
-  return i >= 1 && i <= DEFAULT_HOSTS.length ? i - 1 : -1;
+  return i >= 1 && i <= count ? i - 1 : -1;
 }
 
 // Each statement is atomic across concurrent connections and Worker isolates.
@@ -310,7 +349,7 @@ async function handleRequest(request, env, ctx) {
     if (parts.length < 2 || !equalUUID(parts[1], cfg.uuid)) return response('Not found', 404);
     // QR images are rendered on demand so the page itself stays cheap (Free plan CPU limit).
     if (kind === 'qr' && parts.length === 4) return qrResponse(cfg, url, parts[3]);
-    if (parts.length > 3 || (!TYPES.has(kind) && parseSingleNode(kind) < 0)) return response('Not found', 404);
+    if (parts.length > 3 || (!TYPES.has(kind) && parseSingleNode(kind, cfg.nodes.length) < 0)) return response('Not found', 404);
   }
   const db = database(env);
   let usage;
@@ -331,7 +370,7 @@ async function handleRequest(request, env, ctx) {
   // Node names are plain country-flag names; node host/port/tls unchanged.
   const displayNodes = withDisplayNames(cfg.nodes);
   if (!kind) return renderPage(cfg, usage, url.origin, displayNodes);
-  const single = parseSingleNode(kind);
+  const single = parseSingleNode(kind, displayNodes.length);
   if (single >= 0) return response(utf8Base64(vlessURI(cfg, host, displayNodes[single])), 200, undefined, headers);
   const nodes = displayNodes.filter(n => !(cfg.tlsOnly || kind.startsWith('p')) || n.tls);
   if (kind.endsWith('ty')) return response(utf8Base64(nodes.map(n => vlessURI(cfg, host, n)).join('\n')), 200, undefined, headers);
@@ -339,10 +378,10 @@ async function handleRequest(request, env, ctx) {
   return response(JSON.stringify(singboxConfig(cfg, host, nodes), null, 2), 200, 'application/json; charset=utf-8', headers);
 }
 
-// /UUID/qr/<ty|cl|sb|pty|pcl|psb|n1..n13> -> SVG QR code of that subscription link. No D1 access.
+// /UUID/qr/<ty|cl|sb|pty|pcl|psb|n1..nN> -> SVG QR code of that subscription link. No D1 access.
 const QR_TARGETS = new Set(['ty', 'cl', 'sb', 'pty', 'pcl', 'psb']);
 function qrResponse(cfg, url, target) {
-  if (!QR_TARGETS.has(target) && parseSingleNode(target) < 0) return response('Not found', 404);
+  if (!QR_TARGETS.has(target) && parseSingleNode(target, cfg.nodes.length) < 0) return response('Not found', 404);
   let svg;
   try { svg = qrToSVG(url.origin + '/' + cfg.uuid + '/' + target); }
   catch (error) {

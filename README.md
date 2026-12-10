@@ -9,7 +9,7 @@ A Cloudflare Worker VLESS-over-WebSocket proxy with **strict D1-based traffic qu
 - **VLESS over WebSocket** proxy, single-UUID model, no hardcoded accounts.
 - **Batched quota**: usage is buffered per connection and flushed to D1 every 1 MiB or 1 s with one atomic conditional write, so the recorded usage can never exceed the cap (the D1 free tier allows 100k row writes/day — per-chunk writes would cap a tunnel at ~6.4 GiB/day). First-packet payload, uploads, downloads and DNS queries/responses are counted; protocol overhead (VLESS, WebSocket, TLS, DNS length prefixes) is not.
 - **Expiry control**: new connections are refused after the expiry date; existing connections are closed by a timer and a pre-forward check.
-- **13 nodes** (`ip1`…`ip13` / `pt1`…`pt13`), slots 1–7 non-TLS, 8–13 TLS; country-label node names (e.g. `美国🇺🇸-1`). Remaining traffic is not written into node names — it appears on the status page and in the subscription `Profile-Title` (`Country | remaining xx.xxG | expiry date`).
+- **13 nodes** by default (`ip1`…`ip13` / `pt1`…`pt13`), slots 1–7 non-TLS, 8–13 TLS; country-label node names (e.g. `美国🇺🇸-1`). Set `NODES` to replace the list with any number of entries (`host:port#country` each), with per-node country labels (e.g. `新加坡🇸🇬-1`). Remaining traffic is not written into node names — it appears on the status page and in the subscription `Profile-Title` (`Country | remaining xx.xxG | expiry date`).
 - **Six subscription formats**: generic Base64 (all nodes / TLS-only), Clash Meta / Mihomo (all / TLS-only), Sing-box (all / TLS-only), plus per-node subscriptions and lazily loaded SVG QR codes.
 - **Usage endpoint** (`/UUID/usage`) returning usage JSON, and `Subscription-Userinfo` on subscription responses.
 - **Hardened errors**: the entry `fetch` never ends in Cloudflare Error 1101. Missing UUID, missing D1 binding or a missing `traffic` table produce clear 4xx/5xx plain-text messages; unexpected errors are logged to Workers Logs (UUID redacted).
@@ -47,6 +47,7 @@ After publishing, open `https://<your-domain>/<your-UUID>` on the Worker's real 
 | `cdnip` | No | Single-node entry on the status page; defaults to the original script's `www.visa.com.sg`. |
 | `ip1`…`ip13` | No | Entry address per node slot; original script defaults are kept. Use a domain or IP you have verified. |
 | `pt1`…`pt13` | No | Port per node slot. TLS is bound to the slot (1–7 non-TLS, 8–13 TLS); changing a port does not change its TLS type. |
+| `NODES` | No | Configurable node list; entries separated by newlines, commas, or semicolons, each `host:port#country` (port defaults to 443, country to the `COUNTRY` label; IPv6 must be bracketed, e.g. `[2001:db8::1]:443`). Names are numbered within each country label. When unset, the 13 `ip1`…`ip13` / `pt1`…`pt13` defaults are used. |
 | `TLS_ONLY` | No | `true` makes all subscriptions TLS-only; default `false` keeps all node subscriptions. |
 
 Default entries are carried over from the original configuration and are not speed-tested or guaranteed reachable. Do not treat a country label as evidence of the exit region.
@@ -63,8 +64,8 @@ Default entries are carried over from the original configuration and are not spe
 | `/UUID/sb` | Sing-box config, all nodes |
 | `/UUID/psb` | Sing-box config, TLS-only |
 | `/UUID/usage` | Usage JSON: total bytes and expiry status |
-| `/UUID/n1`…`/UUID/n13` | Per-node subscription (Base64 single VLESS link) |
-| `/UUID/qr/<ty\|cl\|sb\|pty\|pcl\|psb\|n1…n13>` | SVG QR code for the matching subscription link; lazily loaded, no D1 access |
+| `/UUID/n1`…`/UUID/nN` | Per-node subscription (Base64 single VLESS link) |
+| `/UUID/qr/<ty\|cl\|sb\|pty\|pcl\|psb\|n1…nN>` | SVG QR code for the matching subscription link; lazily loaded, no D1 access |
 | `/` or `/ws` + WebSocket Upgrade | Proxy entry, UUID verified inside the protocol; the legacy `/?ed=2560` path still works |
 
 Subscription links contain connection credentials — share them only with people allowed to use the node. Clash configs are JSON (valid YAML too) with auto-select, load-balance, manual select and direct routing for domestic traffic. Sing-box output targets the 1.12+ config format (new DNS server format and routing actions); old DNS/FakeIP and legacy inbound sniff fields are removed. Verify the generated configs by importing them into your client; auto speed tests generate real proxy traffic.
