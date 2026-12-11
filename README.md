@@ -41,7 +41,7 @@ After publishing, open `https://<your-domain>/<your-UUID>` on the Worker's real 
 |---|---|---|
 | `UUID` | Yes | A single UUID v4; the lowercase `uuid` name is also accepted and takes precedence when both exist. Use the secret type. |
 | `D1` | Yes | D1 database binding. If it is missing or unhealthy, proxy requests are refused — never served without billing. |
-| `COUNTRY` | No | Country code, Chinese name, flag, or a combination; default `US`. Display label only, it does not select the exit region. |
+| `COUNTRY` | No | Country code, Chinese name, flag, or a combination; default `US`. All 249 officially assigned ISO 3166-1 alpha-2 country/territory codes are built in with Simplified Chinese names, plus `EU` (欧盟) and `XK` (科索沃) as common extensions; `UK` is normalized to `GB`. Display label only, it does not select the exit region. |
 | `TOTAL_TRAFFIC` | No | Total quota in GiB (1024³ bytes); default `100`; decimals allowed, `0` disables the service. |
 | `EXPIRE_DATE` | No | Default `2027-12-31`; a bare date means that day **UTC 23:59:59.999**. ISO timestamps with a timezone are also accepted, e.g. `2027-12-31T23:59:59+08:00`. |
 | `proxyip` | No | Fallback TCP address, e.g. `example.com:443` or `[2001:db8::1]:443`. |
@@ -49,7 +49,7 @@ After publishing, open `https://<your-domain>/<your-UUID>` on the Worker's real 
 | `cdnip` | No | Single-node entry on the status page; defaults to the original script's `www.visa.com.sg`. |
 | `ip1`…`ip13` | No | Entry address per node slot; original script defaults are kept. Use a domain or IP you have verified. |
 | `pt1`…`pt13` | No | Port per node slot. TLS is bound to the slot (1–7 non-TLS, 8–13 TLS); changing a port does not change its TLS type. |
-| `NODES` | No | Configurable node list; entries separated by newlines, commas, or semicolons, each `host:port#country` (port defaults to 443, country to the `COUNTRY` label; IPv6 must be bracketed, e.g. `[2001:db8::1]:443`). Names are numbered within each country label. When unset, the 13 `ip1`…`ip13` / `pt1`…`pt13` defaults are used. Each node also carries its 2-letter country code, which is what buyer country filtering uses. |
+| `NODES` | No | Configurable node list; entries separated by newlines, commas, or semicolons, each `host:port#country` (port defaults to 443, country to the `COUNTRY` label; IPv6 must be bracketed, e.g. `[2001:db8::1]:443`). Names are numbered within each country label. When unset, the 13 `ip1`…`ip13` / `pt1`…`pt13` defaults are used. Each node also carries its 2-letter country code, which is what buyer country filtering uses. One Cloudflare Worker variable is capped at 5 KB, so a world-size list can be split across `NODES`, `NODES_2`, … `NODES_32`; present chunks are joined in numeric order and parsed as one list. The built-in world table only supplies labels — `/buy` still offers solely the countries actually present in the node list. |
 | `PLANS` | No | Purchase plans as a JSON array of `{label, traffic_gb, days, price_cny}`. Default is 7 tiers: 日卡 10G/1 day ¥3, 周卡 50G/7 days ¥6, 轻量 100G/30 days ¥9, 标准 200G/30 days ¥16, 大流量 500G/30 days ¥29, 季卡 300G/90 days ¥26, 年卡 1000G/365 days ¥89. Country does not change the price. |
 | `PAY_QR_URL` | No | URL of the 收款码 (payment QR) image shown on `/buy`. Empty means no QR has been uploaded yet and the page shows a placeholder instead of a broken image. Must be an `http(s)` URL. |
 | `TLS_ONLY` | No | `true` makes all subscriptions TLS-only; default `false` keeps all node subscriptions. |
