@@ -958,3 +958,64 @@ test('admin disable/enable: a disabled buyer is blocked, re-enable restores them
   const kinds = e.D1.sqlite.prepare('SELECT kind FROM audit_log ORDER BY id').all().map(r => r.kind);
   assert.ok(kinds.includes('disable') && kinds.includes('enable'));
 });
+
+test('world country table: all 249 ISO codes, extensions, aliases and mixed forms', () => {
+  const codes = Object.keys(mod.COUNTRY_MAP);
+  assert.equal(codes.length, 249);
+  assert.equal(new Set(codes).size, 249);
+  assert.equal(new Set(Object.values(mod.COUNTRY_MAP)).size, 249, 'Chinese names are unambiguous');
+  for (const code of codes) {
+    const byCode = mod.resolveCountry(code.toLowerCase());
+    assert.equal(byCode.code, code, code);
+    assert.equal(byCode.cn, mod.COUNTRY_MAP[code], code);
+    assert.equal(mod.resolveCountry(byCode.cn).code, code, 'Chinese round-trip ' + code);
+    assert.equal(mod.resolveCountry(byCode.flag).code, code, 'flag round-trip ' + code);
+  }
+  // Small states / territories that the old ~100-entry table missed.
+  for (const [code, cn] of [['AD','安道尔'],['LI','列支敦士登'],['MC','摩纳哥'],['SM','圣马力诺'],['VA','梵蒂冈'],['NR','瑙鲁'],['TV','图瓦卢'],['AQ','南极洲'],['BV','布韦岛'],['HM','赫德岛和麦克唐纳群岛'],['UM','美国本土外小岛屿'],['SH','圣赫勒拿'],['SJ','斯瓦尔巴和扬马延'],['BL','圣巴泰勒米'],['MF','法属圣马丁'],['SX','荷属圣马丁'],['BQ','荷属加勒比区'],['CW','库拉索'],['EH','西撒哈拉'],['PS','巴勒斯坦']])
+    assert.equal(mod.COUNTRY_MAP[code], cn, code);
+  assert.equal(mod.resolveCountry('UK').code, 'GB');
+  assert.equal(mod.resolveCountry('🇬🇧').code, 'GB');
+  assert.deepEqual(mod.resolveCountry('EU'), { code: 'EU', cn: '欧盟', flag: '🇪🇺' });
+  assert.deepEqual(mod.resolveCountry('XK'), { code: 'XK', cn: '科索沃', flag: '🇽🇰' });
+  assert.equal(mod.resolveCountry('刚果（布）').code, 'CG');
+  assert.equal(mod.resolveCountry('刚果民主共和国').code, 'CD');
+  assert.equal(mod.resolveCountry('刚果').code, '', 'ambiguous bare 刚果 is not guessed');
+  assert.equal(mod.resolveCountry('朝鲜').code, 'KP');
+  assert.equal(mod.resolveCountry('大韩民国').code, 'KR');
+  assert.equal(mod.resolveCountry('中国香港特别行政区').code, 'HK');
+  for (const mixed of ['US 美国', '美国-US', '🇺🇸US', '🇺🇸 美国', 'us/美国'])
+    assert.equal(mod.resolveCountry(mixed).code, 'US', mixed);
+});
+
+test('249 nodes across NODES chunks: subscriptions, n249, QR, /buy and buyer filtering', async () => {
+  const codes = Object.keys(mod.COUNTRY_MAP);
+  const entries = codes.map((c, i) => `n${i + 1}.example.com:443#${c}`);
+  // Split as a real deployment must: one Cloudflare variable is capped at 5 KB.
+  const e = env({ NODES: entries.slice(0, 100).join(','), NODES_2: entries.slice(100, 200).join('\n'), NODES_3: entries.slice(200).join(';') });
+  const cfg = mod.readConfig(e);
+  assert.equal(cfg.nodes.length, 249);
+  assert.equal(mod.nodeCountries(cfg.nodes).length, 249);
+  assert.equal(cfg.nodes[248].country, 'ZW');
+  const ty = await request(e, '/ty');
+  assert.equal(ty.status, 200);
+  assert.equal(Buffer.from(await ty.text(), 'base64').toString('utf8').split('\n').length, 249);
+  const clash = JSON.parse(await (await request(e, '/cl')).text());
+  assert.equal(clash.proxies.length, 249);
+  const singbox = JSON.parse(await (await request(e, '/sb')).text());
+  assert.equal(singbox.outbounds.filter(o => o.type === 'vless').length, 249);
+  assert.equal((await request(e, '/n249')).status, 200);
+  assert.equal((await request(e, '/n250')).status, 404);
+  assert.equal((await request(e, '/qr/n249')).status, 200);
+  const buy = await (await publicRequest(e, '/buy')).text();
+  assert.equal((buy.match(/<option /g) || []).length, 249);
+  // A buyer still sees only their purchased country.
+  addUser(e, USER1, { country: 'ZW' });
+  const buyer = await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty'), e, context());
+  assert.equal(Buffer.from(await buyer.text(), 'base64').toString('utf8').split('\n').length, 1);
+  // Sellable countries come only from actual NODES, not the world table.
+  const small = env({ NODES: 'a.example.com:443#JP,b.example.com:443#JP' });
+  const smallBuy = await (await publicRequest(small, '/buy')).text();
+  assert.equal((smallBuy.match(/<option /g) || []).length, 1);
+  assert.ok(smallBuy.includes('value="JP"') && !smallBuy.includes('value="ZW"'));
+});
