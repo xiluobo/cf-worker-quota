@@ -1,0 +1,73 @@
+name: Collect free Cloudflare IPs
+
+# Collects the public lists in nodes/ip-sources.json and uploads the result
+# as an artifact. It never writes to Cloudflare and never edits the live IP
+# library: review nodes/scanned, copy what you want into nodes/*.txt, then
+# run "Replace Worker IPs".
+#
+# Scheduled runs only collect. GitHub-hosted runners are in the US/EU, so a
+# probe here measures a US/EU network, not a China phone -- useful to see
+# that an address answers at all, useless for ranking China latency. Run
+# scripts/scan-ips.bat at home for real numbers.
+on:
+  workflow_dispatch:
+    inputs:
+      probe:
+        description: Also TLS+trace probe candidates (US/EU latency, not China)
+        required: true
+        type: boolean
+        default: false
+      official_samples:
+        description: Extra addresses sampled from Cloudflare published ranges
+        required: true
+        type: number
+        default: 0
+      max_probe:
+        description: Probe at most this many candidates (0 = all)
+        required: true
+        type: number
+        default: 300
+  schedule:
+    - cron: '17 3 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: collect-free-ips
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Test scanner
+        run: node --test tests/scan-ips.test.mjs
+      - name: Collect public lists
+        env:
+          PROBE: ${{ inputs.probe || false }}
+          SAMPLES: ${{ inputs.official_samples || 0 }}
+          MAX_PROBE: ${{ inputs.max_probe || 300 }}
+        run: |
+          if [ "$PROBE" = "true" ]; then
+            node scripts/scan-ips.mjs --official-samples "$SAMPLES" --max-probe "$MAX_PROBE"
+          else
+            node scripts/scan-ips.mjs --no-probe --official-samples "$SAMPLES"
+          fi
+      - name: Summary
+        run: |
+          node --input-type=module -e "import {readFileSync} from 'node:fs';
+            const r=JSON.parse(readFileSync('./nodes/scanned/report.json','utf8'));
+            console.log(JSON.stringify(r.counts,null,2));
+            console.log('dead sources:',r.sources.filter(s=>!s.ok).map(s=>s.name).join(', ')||'none');
+            console.log(r.vantage)" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scanned-ips
+          path: nodes/scanned/
+          retention-days: 14
