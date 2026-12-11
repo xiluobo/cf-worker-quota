@@ -1,0 +1,205 @@
+{
+  "comment": "Public, maintained lists only. kind is a hint: final classification is by Cloudflare's official IPv4 ranges, so a non-Cloudflare address in a mixed list becomes a reverse-proxy candidate and a Cloudflare address anywhere becomes an official entry candidate.",
+  "sources": [
+    {
+      "kind": "official",
+      "name": "ipdb-bestcf",
+      "url": "https://raw.githubusercontent.com/ymyuuu/IPDB/refs/heads/main/BestCF/bestcfv4.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "joname1",
+      "url": "https://raw.githubusercontent.com/joname1/BestCFip/refs/heads/main/ipv4.txt"
+    },
+    {
+      "kind": "official",
+      "name": "lancelotrar-top400",
+      "url": "https://raw.githubusercontent.com/LancelotRar/best-cf-ips/refs/heads/main/best-cf-ip-scanned-top400.txt"
+    },
+    {
+      "kind": "official",
+      "name": "cfyes",
+      "url": "https://bestcf.tools12345.com/cfyes/ipv4.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "wetest",
+      "url": "https://bestcf.tools12345.com/wetest/ipv4.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "uouin",
+      "url": "https://bestcf.tools12345.com/uouin/all.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "xinyitang3",
+      "url": "https://bestcf.tools12345.com/xinyitang3/ipv4.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "luoli",
+      "url": "https://bestcf.tools12345.com/luoli/all.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "tiancheng",
+      "url": "https://bestcf.tools12345.com/tiancheng/all.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "s5gy",
+      "url": "https://bestcf.tools12345.com/s5gy/all.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "gslege",
+      "url": "https://bestcf.tools12345.com/gslege/Cfxyz.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "mjz-unicom",
+      "url": "https://cf.junzhen.qzz.io/best_ips.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "mjz-telecom",
+      "url": "https://cf.junzhen.qzz.io/best_ips_bj.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "love-ztm-telecom",
+      "url": "https://raw.githubusercontent.com/love-ztm/cfip/refs/heads/main/best_ips.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "love-ztm-unicom",
+      "url": "https://raw.githubusercontent.com/love-ztm/cfip/refs/heads/main/ubest_ips.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "zhixuanwang",
+      "url": "https://bestcf.tools12345.com/zhixuanwang/ipv4-onlyip.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "vvhan",
+      "url": "https://bestcf.tools12345.com/vvhan/ipv4.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "nirevil-bestcf",
+      "url": "https://bestcf.tools12345.com/nirevil/ipv4.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "yuanxiawan",
+      "url": "https://raw.githubusercontent.com/yuanxiawan/cfipv4db/refs/heads/main/cfip.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "cmliu-1",
+      "url": "https://bestcf.tools12345.com/cmliu/all.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "cmliu-2",
+      "url": "https://bestcf.tools12345.com/cmliu2/all.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "cmliu-addressesapi",
+      "url": "https://raw.githubusercontent.com/cmliu/WorkerVless2sub/refs/heads/main/addressesapi.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "lzj",
+      "url": "https://bestcf.tools12345.com/lzj/all.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "lajiao",
+      "url": "https://bestcf.tools12345.com/lajiao/all.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "moistr",
+      "url": "https://bestcf.tools12345.com/moistr/all.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "jiechaocc",
+      "url": "https://raw.githubusercontent.com/JieChaoCC/cf-ip-auto/refs/heads/main/data/ipapi.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "ahang",
+      "url": "https://raw.githubusercontent.com/ahang39/router/refs/heads/main/all.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "ircf",
+      "url": "https://bestcf.tools12345.com/ircf/ipv4.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "einsitang",
+      "url": "https://raw.githubusercontent.com/einsitang/my-fast-cf-ip/refs/heads/master/fastips.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "hubbylei",
+      "url": "https://raw.githubusercontent.com/hubbylei/bestcf/refs/heads/main/bestcf.txt"
+    },
+    {
+      "kind": "mixed",
+      "name": "gshtwy",
+      "url": "https://raw.githubusercontent.com/gshtwy/CF-DNS-Clone/refs/heads/main/wetest-cloudflare-v4.txt"
+    },
+    {
+      "kind": "reverse",
+      "name": "ipdb-bestproxy",
+      "url": "https://ipdb.api.030101.xyz/?type=bestproxy&country=true"
+    },
+    {
+      "kind": "reverse",
+      "name": "ipdb-proxy-all",
+      "url": "https://raw.githubusercontent.com/ymyuuu/IPDB/refs/heads/main/proxy.txt"
+    },
+    {
+      "kind": "reverse",
+      "name": "weduolijia",
+      "url": "https://cdn.jsdelivr.net/gh/weduolijia/-CF-IP@main/raw.all"
+    },
+    {
+      "kind": "reverse",
+      "name": "wentao883-fdip",
+      "url": "https://raw.githubusercontent.com/wentao883/TG-wxgqlfx_ZBDW/main/fdip.txt"
+    },
+    {
+      "kind": "reverse",
+      "name": "wentao883-vlid",
+      "url": "https://raw.githubusercontent.com/wentao883/TG-wxgqlfx_ZBDW/main/vlid.txt"
+    },
+    {
+      "kind": "reverse",
+      "name": "wentao883-yxip",
+      "url": "https://raw.githubusercontent.com/wentao883/TG-wxgqlfx_ZBDW/main/yxip.txt"
+    },
+    {
+      "kind": "reverse",
+      "name": "chatbotplus",
+      "url": "https://raw.githubusercontent.com/ChatBotPlus/cf-proxyips/main/list.txt"
+    },
+    {
+      "kind": "reverse",
+      "name": "mountain787",
+      "url": "https://raw.githubusercontent.com/mountain787/Lunch-Bag-ip/main/proxyip.csv"
+    },
+    {
+      "kind": "reverse",
+      "name": "svip-s",
+      "url": "https://raw.githubusercontent.com/svip-s/cloudflare_ip/refs/heads/main/best_ips.txt"
+    }
+  ]
+}
