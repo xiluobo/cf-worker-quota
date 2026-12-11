@@ -140,7 +140,9 @@ function identity(bindings) {
 async function api(fetchImpl, url, token, options = {}) {
   const response = await fetchImpl(url, {
     ...options,
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...options.headers },
+    // Never set Content-Type here: for the FormData PATCH, fetch must add
+    // multipart/form-data together with its generated boundary.
+    headers: { Authorization: `Bearer ${token}`, ...options.headers },
     signal: AbortSignal.timeout(20000),
   });
   const data = await response.json().catch(() => null);
@@ -166,7 +168,14 @@ export async function updateNodes({ nodesText, proxyText = '', updateProxy = tru
   const url = `https://api.cloudflare.com/client/v4/accounts/${account}/workers/scripts/${WORKER_NAME}/settings`;
   const before = await api(fetchImpl, url, token);
   const bindings = buildBindings(before.bindings, updates, removals);
-  await api(fetchImpl, url, token, { method: 'PATCH', body: JSON.stringify({ bindings }) });
+  // Cloudflare's script-and-version settings PATCH is multipart/form-data
+  // with one "settings" object part, not a JSON request body. The settings
+  // object carries the complete bindings array.
+  const form = new FormData();
+  form.append('settings',
+    new Blob([JSON.stringify({ bindings })], { type: 'application/json' }),
+    'settings.json');
+  await api(fetchImpl, url, token, { method: 'PATCH', body: form });
   const after = await api(fetchImpl, url, token);
   if (!Array.isArray(after.bindings)) throw new Error('Post-write settings did not contain a bindings array.');
   for (const [name, text] of Object.entries(updates)) {
