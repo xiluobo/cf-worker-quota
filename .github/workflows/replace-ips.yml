@@ -1,0 +1,43 @@
+name: Replace Worker IPs
+
+# Manual one-click replacement from nodes/*.txt. No schedule and no
+# speed-test: GitHub-hosted runners do not measure China latency.
+on:
+  workflow_dispatch:
+    inputs:
+      update_proxyip:
+        description: Also replace proxyip/proxyip_backup from nodes/proxyip.txt
+        required: true
+        type: boolean
+        default: true
+      dry_run:
+        description: Validate files only; do not call Cloudflare
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cf-worker-quota-production
+  cancel-in-progress: false
+
+jobs:
+  replace-ips:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      UPDATE_PROXYIP: ${{ inputs.update_proxyip }}
+      DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Test IP parser and binding preservation
+        run: node --test tests/update-nodes.test.mjs
+      - name: Validate library and replace only IP variables
+        run: node scripts/update-nodes.mjs
