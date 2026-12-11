@@ -797,7 +797,13 @@ test('admin second password: UUID alone is not enough when ADMIN is set', async 
   // The session cookie opens the admin pages.
   const authed = await request(e, '/admin/users', { headers: { Cookie: 'admin_session=' + session } });
   assert.equal(authed.status, 200);
-  assert.ok((await authed.text()).includes(USER1.slice(0, 8)));
+  const adminHtml = await authed.text();
+  assert.ok(adminHtml.includes(USER1.slice(0, 8)));
+  assert.match(adminHtml, /class="admin"/);
+  assert.match(adminHtml, /class="admin-nav"/);
+  assert.match(adminHtml, /aria-current="page"/);
+  assert.match(adminHtml, /class="metric-grid"/);
+  assert.match(adminHtml, /用户总数/);
   // A POST action with the password form field also works (no cookie).
   const disabled = await request(e, '/admin/users', formPost({ action: 'disable', prefix: USER1.slice(0, 12), password: 's3cret' }));
   assert.equal(disabled.status, 303);

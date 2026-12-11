@@ -922,11 +922,22 @@ async function handleSelfRotate(request, db, cfg, account, url) {
 // ---- Public purchase pages (no UUID in the path) ----
 // Minimal page shell for form pages (no JavaScript). img-src allows https so
 // the merchant's 收款码 image can be hosted anywhere; form-action is self.
-function simplePage(title, body, imgSrc = "'none'", cspExtra = '') {
+function simplePage(title, body, imgSrc = "'none'", cspExtra = '', pageClass = '') {
   const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHTML(title)}</title>
-  <style>*{box-sizing:border-box}body{font:16px/1.6 system-ui;margin:0;background:#f2f5f9;color:#172437}main{max-width:640px;margin:40px auto;padding:24px}section{background:white;padding:24px;border-radius:16px;margin:18px 0}h1{margin:0}small{color:#526273}label{display:block;margin-top:12px}input,select{width:100%;padding:10px;border:1px solid #bcc8d7;border-radius:6px}input[type=radio]{width:auto}button{margin-top:16px;padding:10px 18px;border:0;border-radius:6px;background:#145ad3;color:white;cursor:pointer}table{width:100%;border-collapse:collapse}td,th{border-bottom:1px solid #e3e9f0;padding:8px 4px;text-align:left;vertical-align:top}.qr{border:2px dashed #bcc8d7;border-radius:12px;padding:24px;text-align:center;color:#526273}.qr img{max-width:260px;width:100%}details{margin:8px 0}summary{cursor:pointer;color:#145ad3}details img{display:block;margin:10px 0}</style></head>
-  <body><main><h1>${escapeHTML(title)}</h1>${body}</main></body></html>`;
+  <style>*{box-sizing:border-box}body{font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;background:#f2f5f9;color:#172437}main{max-width:720px;margin:32px auto;padding:24px}section{background:white;padding:24px;border-radius:16px;margin:18px 0;box-shadow:0 5px 18px #1724370a}h1{margin:0}small{color:#526273}label{display:block;margin-top:12px}input,select{width:100%;padding:10px;border:1px solid #bcc8d7;border-radius:6px}input[type=radio]{width:auto}button{margin-top:16px;padding:10px 18px;border:0;border-radius:6px;background:#145ad3;color:white;cursor:pointer;font:inherit}button:hover{background:#0e49b2}table{width:100%;border-collapse:collapse}td,th{border-bottom:1px solid #e3e9f0;padding:10px 8px;text-align:left;vertical-align:top}.qr{border:2px dashed #bcc8d7;border-radius:12px;padding:24px;text-align:center;color:#526273}.qr img{max-width:260px;width:100%}details{margin:8px 0}summary{cursor:pointer;color:#145ad3}details img{display:block;margin:10px 0}.admin main{max-width:1200px;margin:24px auto;padding:24px}.admin-head{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:18px 22px;background:#10243d;color:white;border-radius:16px}.admin-head h1{font-size:22px}.admin-head p{margin:3px 0 0;color:#b8c9dc;font-size:13px}.admin-nav{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0 20px}.admin-nav a{display:inline-block;text-decoration:none;color:#33465d;background:white;border:1px solid #dbe3ed;border-radius:9px;padding:9px 15px;font-weight:600}.admin-nav a[aria-current=page]{background:#145ad3;border-color:#145ad3;color:white}.admin-section{background:white;padding:20px;border-radius:14px;margin:14px 0;box-shadow:0 5px 18px #1724370a}.admin-section h2{font-size:16px;margin:0 0 12px}.metric-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:14px 0}.metric{background:white;border:1px solid #e0e7f0;border-radius:12px;padding:16px}.metric span{display:block;color:#65758a;font-size:13px}.metric strong{display:block;color:#172437;font-size:24px;margin-top:4px}.table-wrap{overflow:auto;border:1px solid #e3e9f0;border-radius:10px}.admin table{min-width:860px}.admin th{background:#f6f8fb;color:#526273;font-size:13px;position:sticky;top:0}.admin td{font-size:14px}.admin tr:hover td{background:#f8fbff}.admin form{white-space:nowrap}.admin form button{margin:3px 4px 3px 0;padding:7px 10px;font-size:13px}.admin a{color:#145ad3}.admin .admin-nav a{text-decoration:none}.admin .muted{color:#65758a}.admin-head .muted{color:#b8c9dc}@media(max-width:700px){main{margin:10px auto;padding:14px}.admin main{margin:8px auto;padding:12px}.admin-head{align-items:flex-start;flex-direction:column;padding:16px}.admin-section{padding:14px}.admin-nav a{padding:8px 11px}.metric strong{font-size:20px}}</style></head>
+  <body class="${escapeHTML(pageClass)}"><main><h1>${escapeHTML(title)}</h1>${body}</main></body></html>`;
   return response(html, 200, 'text/html; charset=utf-8', { 'Content-Security-Policy': `default-src 'none'; img-src ${imgSrc}; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'${cspExtra ? '; ' + cspExtra : ''}` });
+}
+
+function adminPage(title, active, body) {
+  const nav = [['users', '用户管理'], ['orders', '订单管理'], ['audit', '审计日志']]
+    .map(([key, label]) => `<a href="${key}"${key === active ? ' aria-current="page"' : ''}>${label}</a>`).join('');
+  const shell = `<header class="admin-head"><div><h1>cf-worker-quota</h1><p>站长控制台 · ${escapeHTML(title)}</p></div><span class="muted">Cloudflare Worker</span></header><nav class="admin-nav" aria-label="管理导航">${nav}</nav>${body}`;
+  return simplePage(title, shell, "'none'", '', 'admin');
+}
+
+function adminMetrics(items) {
+  return `<div class="metric-grid">${items.map(([label, value]) => `<div class="metric"><span>${escapeHTML(label)}</span><strong>${escapeHTML(String(value))}</strong></div>`).join('')}</div>`;
 }
 
 function redirect303(location) {
@@ -1143,7 +1154,7 @@ async function renderAdminUsers(rows, db, cfg) {
     const ipChanged = !!(binding && binding.first_country && binding.last_country && binding.first_country !== binding.last_country);
     enriched.push({ ...r, spike, ipChanged, binding });
   }
-  const body = enriched.length ? `<section><table><tr><th>UUID</th><th>国家</th><th>额度</th><th>已用</th><th>剩余</th><th>到期</th><th>状态</th><th>提醒</th><th>操作</th></tr>${enriched.map(r => {
+  const body = enriched.length ? `<section class="admin-section"><h2>客户列表</h2><div class="table-wrap"><table><tr><th>UUID</th><th>国家</th><th>额度</th><th>已用</th><th>剩余</th><th>到期</th><th>状态</th><th>提醒</th><th>操作</th></tr>${enriched.map(r => {
     const total = Number(r.total_bytes), used = Number(r.used_bytes ?? 0);
     const prefix = String(r.uuid).slice(0, 12);
     const warn = [];
@@ -1153,25 +1164,29 @@ async function renderAdminUsers(rows, db, cfg) {
       ? `<form method="post" action="users" style="display:inline"><input type="hidden" name="prefix" value="${e(prefix)}"><input type="hidden" name="action" value="rotate"><button type="submit">轮换UUID</button></form> <form method="post" action="users" style="display:inline"><input type="hidden" name="prefix" value="${e(prefix)}"><input type="hidden" name="action" value="disable"><button type="submit">停用</button></form>`
       : `<form method="post" action="users" style="display:inline"><input type="hidden" name="prefix" value="${e(prefix)}"><input type="hidden" name="action" value="enable"><button type="submit">启用</button></form>`;
     return `<tr><td>${e(String(r.uuid).slice(0, 8))}…</td><td>${e(countryLabel(r.country))}</td><td>${(total / GIB).toFixed(2)}G</td><td>${(used / GIB).toFixed(2)}G</td><td>${(Math.max(0, total - used) / GIB).toFixed(2)}G</td><td>${e(new Date(Number(r.expires_ms)).toISOString().slice(0, 10))}</td><td>${e(r.status)}</td><td>${e(warn.join('；'))}</td><td>${action}</td></tr>`;
-  }).join('')}</table></section>` : `<section><p>暂无用户。</p></section>`;
-  return simplePage('用户管理', body + `<p><a href="orders">订单管理</a> · <a href="audit">审计日志</a></p>`);
+  }).join('')}</table></div></section>` : `<section class="admin-section"><p>暂无用户。</p></section>`;
+  const active = enriched.filter(r => r.status === 'active').length;
+  const remaining = enriched.reduce((sum, r) => sum + Math.max(0, Number(r.total_bytes) - Number(r.used_bytes ?? 0)), 0);
+  return adminPage('用户管理', 'users', adminMetrics([['用户总数', enriched.length], ['正常用户', active], ['剩余总流量', (remaining / GIB).toFixed(2) + ' GB']]) + body);
 }
 
 function renderAdminOrders(rows, path) {
   const e = escapeHTML;
-  const body = rows.length ? `<section><table><tr><th>订单号</th><th>套餐</th><th>国家</th><th>金额</th><th>交易单号</th><th>状态</th><th>下单时间</th><th>操作</th></tr>${rows.map(r => {
+  const body = rows.length ? `<section class="admin-section"><h2>订单列表</h2><div class="table-wrap"><table><tr><th>订单号</th><th>套餐</th><th>国家</th><th>金额</th><th>交易单号</th><th>状态</th><th>下单时间</th><th>操作</th></tr>${rows.map(r => {
     const action = r.status === 'pending'
       ? `<form method="post" action="${e(path)}" style="display:inline"><input type="hidden" name="id" value="${e(r.id)}"><input type="hidden" name="action" value="approve"><button type="submit">通过</button></form> <form method="post" action="${e(path)}" style="display:inline"><input type="hidden" name="id" value="${e(r.id)}"><input type="hidden" name="action" value="reject"><button type="submit">拒绝</button></form>`
       : `<a href="/order/${e(r.id)}">查看</a>`;
     return `<tr><td>${e(r.id)}</td><td>${e(r.plan_label)} · ${r.traffic_gb}G/${r.days}天</td><td>${e(countryLabel(r.country))}</td><td>¥${r.amount_cny}</td><td>${e(r.buyer_txn || '')}</td><td>${e(r.status)}</td><td>${e(new Date(Number(r.created_ms)).toISOString().slice(0, 10))}</td><td>${action}</td></tr>`;
-  }).join('')}</table></section>` : `<section><p>暂无订单。</p></section>`;
-  return simplePage('订单管理', body + `<p><a href="users">用户管理</a> · <a href="audit">审计日志</a></p>`);
+  }).join('')}</table></div></section>` : `<section class="admin-section"><p>暂无订单。</p></section>`;
+  const pending = rows.filter(r => r.status === 'pending').length;
+  const approved = rows.filter(r => r.status === 'approved').length;
+  return adminPage('订单管理', 'orders', adminMetrics([['订单总数', rows.length], ['待处理', pending], ['已开通', approved]]) + body);
 }
 
 function renderAdminAudit(rows) {
   const e = escapeHTML;
-  const body = rows.length ? `<section><table><tr><th>时间</th><th>事件</th><th>UUID</th><th>详情</th><th>IP</th></tr>${rows.map(r => `<tr><td>${e(new Date(Number(r.ts)).toISOString().slice(0, 19).replace('T', ' '))}</td><td>${e(r.kind)}</td><td>${r.uuid ? e(String(r.uuid).slice(0, 8)) + '…' : ''}</td><td>${e(r.detail || '')}</td><td>${e(r.ip || '')}</td></tr>`).join('')}</table></section>` : `<section><p>暂无审计记录。</p></section>`;
-  return simplePage('审计日志', body + `<p><a href="users">用户管理</a> · <a href="orders">订单管理</a></p>`);
+  const body = rows.length ? `<section class="admin-section"><h2>最近 100 条记录</h2><div class="table-wrap"><table><tr><th>时间</th><th>事件</th><th>UUID</th><th>详情</th><th>IP</th></tr>${rows.map(r => `<tr><td>${e(new Date(Number(r.ts)).toISOString().slice(0, 19).replace('T', ' '))}</td><td>${e(r.kind)}</td><td>${r.uuid ? e(String(r.uuid).slice(0, 8)) + '…' : ''}</td><td>${e(r.detail || '')}</td><td>${e(r.ip || '')}</td></tr>`).join('')}</table></div></section>` : `<section class="admin-section"><p>暂无审计记录。</p></section>`;
+  return adminPage('审计日志', 'audit', adminMetrics([['记录数', rows.length], ['显示范围', '最近 100 条']]) + body);
 }
 
 // Admin user actions: rotate (one-click UUID rotation), disable / enable.

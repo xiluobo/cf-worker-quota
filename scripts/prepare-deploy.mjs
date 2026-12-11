@@ -2,10 +2,29 @@
 // Deployment entry is worker.js (the tested, quota-enforcing build).
 // The desktop version lives in reference/desktop-version.js and is not deployed.
 import { mkdir, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 export const WORKER_NAME = 'cf-worker-quota';
 export const DEPLOY_ENTRY = '../worker.js';
+
+// Keep production's preferred nodes and fallback egress reproducible from the
+// tracked source files. Cloudflare caps a single Worker variable at 5 KB.
+export function buildNodeVars() {
+  const nodes = readFileSync(new URL('../nodes/cloudflare.txt', import.meta.url), 'utf8')
+    .split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith('#'));
+  if (!nodes.length) throw new Error('nodes/cloudflare.txt contains no preferred IP nodes.');
+  const nodeList = nodes.join(',');
+  if (Buffer.byteLength(nodeList, 'utf8') > 5000) throw new Error('Preferred node list exceeds Cloudflare\'s 5 KB Worker variable limit.');
+  const proxy = Object.fromEntries(readFileSync(new URL('../nodes/proxyip.txt', import.meta.url), 'utf8')
+    .split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith('#') && line.includes('='))
+    .map(line => { const i = line.indexOf('='); return [line.slice(0, i).trim(), line.slice(i + 1).trim()]; }));
+  for (const name of ['proxyip', 'proxyip_backup']) {
+    if (!/^(?:\[[0-9a-f:]+\]|[a-z0-9.-]+):\d+$/i.test(proxy[name] || ''))
+      throw new Error(`nodes/proxyip.txt must define a valid ${name}=host:port value.`);
+  }
+  return { NODES: nodeList, proxyip: proxy.proxyip, proxyip_backup: proxy.proxyip_backup };
+}
 
 export function buildConfig(settings, account) {
   const bindings = settings.bindings || [];
@@ -20,6 +39,7 @@ export function buildConfig(settings, account) {
   return {
     name: WORKER_NAME, main: DEPLOY_ENTRY, account_id: account,
     compatibility_date: '2026-09-30', keep_vars: true, observability: { enabled: true },
+    vars: buildNodeVars(),
     ...(settings.compatibility_flags?.length ? { compatibility_flags: settings.compatibility_flags } : {}),
     d1_databases: databases.map(b => ({ binding: b.name, database_id: b.id }))
   };
@@ -36,6 +56,7 @@ export function buildBootstrapConfig(account, databaseId) {
   return {
     name: WORKER_NAME, main: DEPLOY_ENTRY, account_id: account,
     compatibility_date: '2026-09-30', keep_vars: true, observability: { enabled: true },
+    vars: buildNodeVars(),
     d1_databases: [{ binding: 'D1', database_id: databaseId }]
   };
 }
@@ -70,7 +91,7 @@ if (typeof process !== 'undefined' && process.argv[1] === fileURLToPath(import.m
       const data = await result.json();
       if (!data.success || !data.result) throw new Error('Cloudflare did not return Worker settings.');
       await writeConfig(buildConfig(data.result, account));
-      console.log('Deployment config prepared using existing D1 bindings; dashboard variables will be preserved.');
+      console.log('Deployment config prepared using existing D1 bindings and synced preferred nodes/proxy fallbacks; other dashboard variables are preserved.');
     }
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

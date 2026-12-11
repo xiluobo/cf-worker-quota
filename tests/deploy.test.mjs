@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { buildConfig, buildBootstrapConfig, DEPLOY_ENTRY } from '../scripts/prepare-deploy.mjs';
+import { buildConfig, buildBootstrapConfig, buildNodeVars, DEPLOY_ENTRY } from '../scripts/prepare-deploy.mjs';
 
 test('deployment entry is the tested quota worker', () => {
   assert.equal(DEPLOY_ENTRY, '../worker.js');
@@ -24,6 +24,9 @@ test('bootstrap config uses the provided D1 database without existing settings',
   const config = buildBootstrapConfig('account', '11111111-1111-1111-1111-111111111111');
   assert.equal(config.main, '../worker.js');
   assert.deepEqual(config.d1_databases, [{ binding: 'D1', database_id: '11111111-1111-1111-1111-111111111111' }]);
+  assert.equal(config.vars.NODES.split(',').length, 75);
+  assert.equal(config.vars.proxyip, '47.75.125.163:443');
+  assert.equal(config.vars.proxyip_backup, '47.57.181.17:443');
   assert.throws(() => buildBootstrapConfig('account', 'not-a-database-id'), /D1_DATABASE_ID/);
 });
 
@@ -39,7 +42,10 @@ test('deployment preserves database IDs and never writes credentials into config
   assert.equal(config.observability.enabled, true);
   assert.equal(buildBootstrapConfig('account', '11111111-1111-1111-1111-111111111111').observability.enabled, true);
   assert.deepEqual(config.d1_databases.map(b=>b.database_id),['original-database','other-database']);
-  assert.equal(config.vars,undefined);
+  assert.deepEqual(config.vars, buildNodeVars());
+  assert.equal(config.vars.NODES.split(',').length, 75);
+  assert.ok(!('UUID' in config.vars), 'UUID must remain a Worker secret and is never written to deploy config');
+  assert.ok(Buffer.byteLength(config.vars.NODES, 'utf8') < 5000, 'node list stays within Cloudflare per-variable limit');
   assert.throws(()=>buildConfig({bindings:[]},'account'),/D1/);
   assert.throws(()=>buildConfig({bindings:[settings.bindings[0]]},'account'),/UUID/);
   assert.throws(()=>buildConfig({bindings:[...settings.bindings,{type:'kv_namespace',name:'KV'}]},'account'),/additional/);
