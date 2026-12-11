@@ -17,6 +17,25 @@ const live = () => ([
   { type: 'plain_text', name: 'proxyip', text: '192.0.2.1:443' },
 ]);
 
+// Decode and strictly check Cloudflare's multipart settings request:
+// FormData with exactly one application/json "settings" part whose JSON
+// object contains only the complete bindings array. Fetch owns the outer
+// multipart Content-Type/boundary, so the script must not set that header.
+async function decodeSettingsPatch(options) {
+  assert.ok(options.body instanceof FormData, 'PATCH body must be FormData');
+  assert.ok(!Object.keys(options.headers || {}).some(name => name.toLowerCase() === 'content-type'),
+    'script must not set Content-Type for FormData');
+  assert.deepEqual([...options.body.keys()], ['settings']);
+  const part = options.body.get('settings');
+  assert.ok(part instanceof Blob, 'settings part must be a Blob');
+  assert.equal(part.type, 'application/json');
+  assert.equal(part.name, 'settings.json');
+  const settings = JSON.parse(await part.text());
+  assert.deepEqual(Object.keys(settings), ['bindings']);
+  assert.ok(Array.isArray(settings.bindings));
+  return settings.bindings;
+}
+
 // In-memory Cloudflare settings endpoint. `afterPatch` may corrupt the
 // stored state to prove read-back verification catches it.
 function settingsApi(initial, afterPatch = bindings => bindings) {
@@ -24,7 +43,7 @@ function settingsApi(initial, afterPatch = bindings => bindings) {
   state.fetchImpl = async (url, options = {}) => {
     state.calls.push(options.method || 'GET');
     if (options.method === 'PATCH') {
-      state.sent = JSON.parse(options.body).bindings;
+      state.sent = await decodeSettingsPatch(options);
       state.current = afterPatch(state.sent.map(b =>
         b.type === 'inherit' ? { type: 'secret_text', name: b.name } : structuredClone(b)));
     }
@@ -98,7 +117,7 @@ test('one PATCH, then read-back verification', async () => {
   const fetchImpl = async (url, options = {}) => {
     calls.push(options.method || 'GET');
     if (options.method === 'PATCH') {
-      const sent = JSON.parse(options.body).bindings;
+      const sent = await decodeSettingsPatch(options);
       assert.deepEqual(sent.find(b => b.name === 'UUID'), { type: 'inherit', name: 'UUID' });
       current = sent.map(b => b.type === 'inherit' ? { type: 'secret_text', name: b.name } : b);
     }
