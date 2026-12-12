@@ -927,16 +927,72 @@ async function handleSelfRotate(request, db, cfg, account, url) {
 // Minimal page shell for form pages (no JavaScript). img-src allows https so
 // the merchant's 收款码 image can be hosted anywhere; form-action is self.
 function simplePage(title, body, imgSrc = "'none'", cspExtra = '', pageClass = '') {
-  const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHTML(title)}</title>
-  <style>*{box-sizing:border-box}body{font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;background:#f2f5f9;color:#172437}main{max-width:720px;margin:32px auto;padding:24px}section{background:white;padding:24px;border-radius:16px;margin:18px 0;box-shadow:0 5px 18px #1724370a}h1{margin:0}small{color:#526273}label{display:block;margin-top:12px}input,select{width:100%;padding:10px;border:1px solid #bcc8d7;border-radius:6px}input[type=radio]{width:auto}button{margin-top:16px;padding:10px 18px;border:0;border-radius:6px;background:#145ad3;color:white;cursor:pointer;font:inherit}button:hover{background:#0e49b2}table{width:100%;border-collapse:collapse}td,th{border-bottom:1px solid #e3e9f0;padding:10px 8px;text-align:left;vertical-align:top}.qr{border:2px dashed #bcc8d7;border-radius:12px;padding:24px;text-align:center;color:#526273}.qr img{max-width:260px;width:100%}details{margin:8px 0}summary{cursor:pointer;color:#145ad3}details img{display:block;margin:10px 0}.admin main{max-width:1200px;margin:24px auto;padding:24px}.admin-head{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:18px 22px;background:#10243d;color:white;border-radius:16px}.admin-head h1{font-size:22px}.admin-head p{margin:3px 0 0;color:#b8c9dc;font-size:13px}.admin-nav{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0 20px}.admin-nav a{display:inline-block;text-decoration:none;color:#33465d;background:white;border:1px solid #dbe3ed;border-radius:9px;padding:9px 15px;font-weight:600}.admin-nav a[aria-current=page]{background:#145ad3;border-color:#145ad3;color:white}.admin-section{background:white;padding:20px;border-radius:14px;margin:14px 0;box-shadow:0 5px 18px #1724370a}.admin-section h2{font-size:16px;margin:0 0 12px}.metric-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:14px 0}.metric{background:white;border:1px solid #e0e7f0;border-radius:12px;padding:16px}.metric span{display:block;color:#65758a;font-size:13px}.metric strong{display:block;color:#172437;font-size:24px;margin-top:4px}.table-wrap{overflow:auto;border:1px solid #e3e9f0;border-radius:10px}.admin table{min-width:860px}.admin th{background:#f6f8fb;color:#526273;font-size:13px;position:sticky;top:0}.admin td{font-size:14px}.admin tr:hover td{background:#f8fbff}.admin form{white-space:nowrap}.admin form button{margin:3px 4px 3px 0;padding:7px 10px;font-size:13px}.admin a{color:#145ad3}.admin .admin-nav a{text-decoration:none}.admin .muted{color:#65758a}.admin-head .muted{color:#b8c9dc}@media(max-width:700px){main{margin:10px auto;padding:14px}.admin main{margin:8px auto;padding:12px}.admin-head{align-items:flex-start;flex-direction:column;padding:16px}.admin-section{padding:14px}.admin-nav a{padding:8px 11px}.metric strong{font-size:20px}}</style></head>
-  <body class="${escapeHTML(pageClass)}"><main><h1>${escapeHTML(title)}</h1>${body}</main></body></html>`;
-  return response(html, 200, 'text/html; charset=utf-8', { 'Content-Security-Policy': `default-src 'none'; img-src ${imgSrc}; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'${cspExtra ? '; ' + cspExtra : ''}` });
+  const html = [
+    '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>',
+    escapeHTML(title),
+    '</title><style>',
+    '*{box-sizing:border-box}',
+    ':root{color-scheme:light}',
+    'body{min-height:100vh;font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;background:#f4f7fb;color:#172437}',
+    'main{width:calc(100% - 32px);max-width:720px;margin:clamp(16px,4vw,36px) auto;padding:0 0 24px}',
+    'main>h1{margin:0 0 18px;font-size:clamp(1.55rem,4vw,2rem);line-height:1.2;letter-spacing:-.02em}',
+    'section{background:#fff;padding:clamp(16px,3vw,24px);border:1px solid #e1e8f0;border-radius:16px;margin:16px 0;box-shadow:0 8px 24px #1724370a}',
+    'h2{font-size:1.15rem;line-height:1.3;margin:0 0 12px}',
+    'small{color:#526273}',
+    'label{display:block;margin-top:12px;font-weight:600}',
+    'input:not([type=hidden]),select{display:block;width:100%;min-height:44px;padding:10px 12px;border:1px solid #bcc8d7;border-radius:8px;background:#fff;color:inherit;font:inherit}',
+    'input[type=radio]{display:inline-block;width:auto;min-height:0;margin-right:6px;accent-color:#145ad3}',
+    'button{min-height:44px;padding:10px 16px;border:0;border-radius:9px;background:#145ad3;color:#fff;cursor:pointer;font:inherit;font-weight:650;transition:background-color .15s,transform .15s}',
+    'button:hover{background:#0e49b2;transform:translateY(-1px)}',
+    'a{color:#145ad3}',
+    ':focus-visible{outline:3px solid #60a5fa;outline-offset:3px}',
+    'table{width:100%;border-collapse:collapse}',
+    'td,th{border-bottom:1px solid #e3e9f0;padding:10px 8px;text-align:left;vertical-align:top}',
+    '.table-wrap{overflow:auto;overscroll-behavior-x:contain;border:1px solid #e3e9f0;border-radius:10px}',
+    '.qr{border:2px dashed #bcc8d7;border-radius:12px;padding:20px;text-align:center;color:#526273}',
+    '.qr img{display:block;max-width:260px;width:100%;height:auto;margin:10px auto 0}',
+    'details{margin:8px 0}',
+    'summary{cursor:pointer;color:#145ad3;font-weight:600}',
+    '.admin main{max-width:1200px}',
+    '.admin-head{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:18px 22px;background:#10243d;color:#fff;border-radius:16px}',
+    '.admin-head .admin-brand{margin:0;color:#fff;font-size:1.1rem;font-weight:750}',
+    '.admin-head p{margin:3px 0 0;color:#d4dfeb;font-size:13px}',
+    '.admin-nav{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0 20px}',
+    '.admin-nav a{display:inline-flex;align-items:center;min-height:44px;text-decoration:none;color:#33465d;background:#fff;border:1px solid #dbe3ed;border-radius:9px;padding:8px 15px;font-weight:650}',
+    '.admin-nav a[aria-current=page]{background:#145ad3;border-color:#145ad3;color:#fff}',
+    '.admin-section{background:#fff;padding:20px;border:1px solid #e1e8f0;border-radius:14px;margin:14px 0;box-shadow:0 8px 24px #1724370a}',
+    '.admin-section h2{font-size:16px;margin:0 0 12px}',
+    '.metric-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:14px 0}',
+    '.metric{background:#fff;border:1px solid #e0e7f0;border-radius:12px;padding:16px}',
+    '.metric span{display:block;color:#526273;font-size:13px}',
+    '.metric strong{display:block;color:#172437;font-size:24px;margin-top:4px}',
+    '.table-wrap:focus-visible{outline:3px solid #60a5fa;outline-offset:3px}',
+    '.admin table{min-width:860px}',
+    '.admin th{background:#f6f8fb;color:#526273;font-size:13px;position:sticky;top:0}',
+    '.admin td{font-size:14px}',
+    '.admin tr:hover td{background:#f8fbff}',
+    '.admin form{white-space:nowrap}',
+    '.admin form button{min-height:38px;margin:3px 4px;padding:7px 10px;font-size:13px}',
+    '.admin .muted{color:#d4dfeb}',
+    '@media(max-width:700px){main{width:calc(100% - 24px);margin:14px auto;padding-bottom:18px}.admin main{margin:14px auto}.admin-head{align-items:flex-start;flex-direction:column;padding:16px}.admin-section{padding:14px}.admin-nav a{padding:8px 11px}.metric-grid{grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}.metric strong{font-size:20px}}',
+    '@media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;transition-duration:.01ms!important}}',
+    '</style></head><body class="',
+    escapeHTML(pageClass),
+    '"><main><h1>',
+    escapeHTML(title),
+    '</h1>',
+    body,
+    '</main></body></html>'
+  ].join('');
+  return response(html, 200, 'text/html; charset=utf-8', {
+    'Content-Security-Policy': "default-src 'none'; img-src " + imgSrc + "; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" + (cspExtra ? '; ' + cspExtra : '')
+  });
 }
 
 function adminPage(title, active, body) {
   const nav = [['users', '用户管理'], ['orders', '订单管理'], ['audit', '审计日志']]
-    .map(([key, label]) => `<a href="${key}"${key === active ? ' aria-current="page"' : ''}>${label}</a>`).join('');
-  const shell = `<header class="admin-head"><div><h1>cf-worker-quota</h1><p>站长控制台 · ${escapeHTML(title)}</p></div><span class="muted">Cloudflare Worker</span></header><nav class="admin-nav" aria-label="管理导航">${nav}</nav>${body}`;
+    .map(([key, label]) => '<a href="' + key + '"' + (key === active ? ' aria-current="page"' : '') + '>' + label + '</a>').join('');
+  const shell = '<header class="admin-head"><div><p class="admin-brand">cf-worker-quota</p><p>站长控制台 · ' + escapeHTML(title) + '</p></div><span class="muted">Cloudflare Worker</span></header><nav class="admin-nav" aria-label="管理导航">' + nav + '</nav>' + body;
   return simplePage(title, shell, "'none'", '', 'admin');
 }
 
@@ -1158,7 +1214,7 @@ async function renderAdminUsers(rows, db, cfg) {
     const ipChanged = !!(binding && binding.first_country && binding.last_country && binding.first_country !== binding.last_country);
     enriched.push({ ...r, spike, ipChanged, binding });
   }
-  const body = enriched.length ? `<section class="admin-section"><h2>客户列表</h2><div class="table-wrap"><table><tr><th>UUID</th><th>国家</th><th>额度</th><th>已用</th><th>剩余</th><th>到期</th><th>状态</th><th>提醒</th><th>操作</th></tr>${enriched.map(r => {
+  const body = enriched.length ? `<section class="admin-section"><h2>客户列表</h2><div class="table-wrap" role="region" tabindex="0" aria-label="数据表格，可横向滚动"><table><tr><th>UUID</th><th>国家</th><th>额度</th><th>已用</th><th>剩余</th><th>到期</th><th>状态</th><th>提醒</th><th>操作</th></tr>${enriched.map(r => {
     const total = Number(r.total_bytes), used = Number(r.used_bytes ?? 0);
     const prefix = String(r.uuid).slice(0, 12);
     const warn = [];
@@ -1176,7 +1232,7 @@ async function renderAdminUsers(rows, db, cfg) {
 
 function renderAdminOrders(rows, path) {
   const e = escapeHTML;
-  const body = rows.length ? `<section class="admin-section"><h2>订单列表</h2><div class="table-wrap"><table><tr><th>订单号</th><th>套餐</th><th>国家</th><th>金额</th><th>交易单号</th><th>状态</th><th>下单时间</th><th>操作</th></tr>${rows.map(r => {
+  const body = rows.length ? `<section class="admin-section"><h2>订单列表</h2><div class="table-wrap" role="region" tabindex="0" aria-label="数据表格，可横向滚动"><table><tr><th>订单号</th><th>套餐</th><th>国家</th><th>金额</th><th>交易单号</th><th>状态</th><th>下单时间</th><th>操作</th></tr>${rows.map(r => {
     const action = r.status === 'pending'
       ? `<form method="post" action="${e(path)}" style="display:inline"><input type="hidden" name="id" value="${e(r.id)}"><input type="hidden" name="action" value="approve"><button type="submit">通过</button></form> <form method="post" action="${e(path)}" style="display:inline"><input type="hidden" name="id" value="${e(r.id)}"><input type="hidden" name="action" value="reject"><button type="submit">拒绝</button></form>`
       : `<a href="/order/${e(r.id)}">查看</a>`;
@@ -1189,7 +1245,7 @@ function renderAdminOrders(rows, path) {
 
 function renderAdminAudit(rows) {
   const e = escapeHTML;
-  const body = rows.length ? `<section class="admin-section"><h2>最近 100 条记录</h2><div class="table-wrap"><table><tr><th>时间</th><th>事件</th><th>UUID</th><th>详情</th><th>IP</th></tr>${rows.map(r => `<tr><td>${e(new Date(Number(r.ts)).toISOString().slice(0, 19).replace('T', ' '))}</td><td>${e(r.kind)}</td><td>${r.uuid ? e(String(r.uuid).slice(0, 8)) + '…' : ''}</td><td>${e(r.detail || '')}</td><td>${e(r.ip || '')}</td></tr>`).join('')}</table></div></section>` : `<section class="admin-section"><p>暂无审计记录。</p></section>`;
+  const body = rows.length ? `<section class="admin-section"><h2>最近 100 条记录</h2><div class="table-wrap" role="region" tabindex="0" aria-label="数据表格，可横向滚动"><table><tr><th>时间</th><th>事件</th><th>UUID</th><th>详情</th><th>IP</th></tr>${rows.map(r => `<tr><td>${e(new Date(Number(r.ts)).toISOString().slice(0, 19).replace('T', ' '))}</td><td>${e(r.kind)}</td><td>${r.uuid ? e(String(r.uuid).slice(0, 8)) + '…' : ''}</td><td>${e(r.detail || '')}</td><td>${e(r.ip || '')}</td></tr>`).join('')}</table></div></section>` : `<section class="admin-section"><p>暂无审计记录。</p></section>`;
   return adminPage('审计日志', 'audit', adminMetrics([['记录数', rows.length], ['显示范围', '最近 100 条']]) + body);
 }
 
@@ -1818,25 +1874,114 @@ function renderPage(cfg, usage, origin, displayNodes, statusOverride = null, acc
   const nonce = crypto.randomUUID().replaceAll('-', '');
   const e = escapeHTML;
   const status = statusOverride || (usage.expired ? '已到期' : usage.exhausted ? '流量已用尽' : '可用');
+  const statusClass = statusOverride || usage.expired || usage.exhausted ? 'status-pill status-pill--warning' : 'status-pill';
   const links = [['通用订阅', 'ty'], ['Clash Meta', 'cl'], ['Sing-box', 'sb'], ['通用订阅 · 仅 TLS', 'pty'], ['Clash Meta · 仅 TLS', 'pcl'], ['Sing-box · 仅 TLS', 'psb']];
   const single = [{ host: cfg.cdnip, port: 8443, tls: true, name: cfg.country }];
   if (!cfg.tlsOnly) single.push({ host: cfg.cdnip, port: 8880, tls: false, name: cfg.country });
   const subFields = links.map(([name, suffix]) => [name, origin + '/' + cfg.uuid + '/' + suffix, suffix]);
-  const qr = target => `<details><summary>二维码</summary><img loading="lazy" width="160" height="160" alt="二维码" src="${e(origin + '/' + cfg.uuid + '/qr/' + target)}"></details>`;
-  const uriFields = single.map(n => [n.tls ? '单节点 · TLS' : '单节点 · 非 TLS', vlessURI(cfg, new URL(origin).hostname, n)]);
   const host = new URL(origin).hostname;
+  const uriFields = single.map(n => [n.tls ? '单节点 · TLS' : '单节点 · 非 TLS', vlessURI(cfg, host, n)]);
   const nodeFields = (displayNodes || cfg.nodes).map((n, i) => ({
     name: n.name, sub: origin + '/' + cfg.uuid + '/n' + (i + 1), target: 'n' + (i + 1), uri: vlessURI(cfg, host, n)
   }));
-  const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>节点与订阅</title>
-  <style nonce="${nonce}">*{box-sizing:border-box}body{font:16px/1.6 system-ui;margin:0;background:#f2f5f9;color:#172437}main{max-width:850px;margin:40px auto;padding:24px}section{background:white;padding:24px;border-radius:16px;margin:18px 0}.announcement{display:flex;gap:12px;align-items:flex-start;background:linear-gradient(135deg,#eff6ff,#f0fdf4);border:1px solid #c7ddf7;border-radius:14px;padding:14px 18px;margin:0 0 18px}.announcement strong{flex:none;color:#145ad3}.announcement p{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}h1{margin:0}small{color:#526273}label{display:block;margin-top:16px}input{width:calc(100% - 80px);padding:10px;border:1px solid #bcc8d7;border-radius:6px}button{margin-left:8px;padding:10px;border:0;border-radius:6px;background:#145ad3;color:white;cursor:pointer}progress{width:100%;height:18px}#notice{min-height:26px}details{margin:8px 0}summary{cursor:pointer;color:#145ad3}details img{display:block;margin:10px 0}</style></head>
-  <body><main><aside class="announcement" aria-label="服务公告"><strong>公告</strong><p>${e(cfg.announcement || '暂无公告')}</p></aside><h1>${e(cfg.country)} · ${status}</h1><section><strong>剩余 ${(usage.remaining / GIB).toFixed(2)} GiB / ${(cfg.total / GIB).toFixed(2)} GiB</strong><progress max="${Math.max(cfg.total,1)}" value="${Math.min(usage.used,cfg.total)}"></progress><p>剩余 ${usage.remainingDays.toFixed(1)} 天 · 到期 ${e(new Date(cfg.expires).toISOString())}</p><small>额度统计上传与下载的有效载荷。请保管好这些链接；其中包含连接凭据。国家名称仅为标签。</small></section>
-  <section><h2>订阅与节点</h2>${subFields.map(([name,value,target],i) => `<label for="link-${i}">${e(name)}</label><input id="link-${i}" readonly value="${e(value)}"><button data-copy="link-${i}">复制</button>${qr(target)}`).join('')}${uriFields.map(([name,value],i) => `<label for="uri-${i}">${e(name)}</label><input id="uri-${i}" readonly value="${e(value)}"><button data-copy="uri-${i}">复制</button>`).join('')}<p id="notice" role="status"></p></section>
-  <section><h2>单节点订阅</h2><small>每个节点单独订阅；剩余流量与到期日见上方及订阅标题。</small>${nodeFields.map((f,i) => `<label for="nsub-${i}">${e(f.name)} · 订阅</label><input id="nsub-${i}" readonly value="${e(f.sub)}"><button data-copy="nsub-${i}">复制</button>${qr(f.target)}<label for="nuri-${i}">${e(f.name)} · 节点</label><input id="nuri-${i}" readonly value="${e(f.uri)}"><button data-copy="nuri-${i}">复制</button>`).join('')}</section>
-  ${account?.source === 'user' ? `<section><h2>轮换 UUID</h2><p><small>怀疑 UUID 泄露时可以自己轮换一次，旧 UUID 立即失效，新 UUID 会显示在下一页。${cfg.rotateIntervalDays} 天内只能轮换一次。</small></p><form method="post" action="${e(origin + '/' + cfg.uuid + '/rotate')}"><button type="submit">轮换我的 UUID</button></form></section>` : ''}</main>
-  <script nonce="${nonce}">document.addEventListener('click',async event=>{const id=event.target.dataset.copy;if(!id)return;const input=document.getElementById(id);try{await navigator.clipboard.writeText(input.value);document.getElementById('notice').textContent='已复制';}catch{input.focus();input.select();document.getElementById('notice').textContent='请按 Ctrl+C 复制';}});</script></body></html>`;
-  return response(html, 200, 'text/html; charset=utf-8', { 'Content-Security-Policy': `default-src 'none'; img-src 'self'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'` });
+  const copyField = (id, label, value) => '<div class="copy-item"><label for="' + e(id) + '">' + e(label) +
+    '</label><div class="copy-row"><input id="' + e(id) + '" readonly spellcheck="false" value="' + e(value) +
+    '"><button type="button" data-copy="' + e(id) + '" aria-label="复制' + e(label) + '">复制</button></div></div>';
+  const qr = (target, label) => '<details class="qr-details"><summary>显示' + e(label) + '二维码</summary><img loading="lazy" width="160" height="160" alt="' +
+    e(label) + '二维码" src="' + e(origin + '/' + cfg.uuid + '/qr/' + target) + '"></details>';
+  const subscriptionsHtml = subFields.map(([name, value, target], i) =>
+    '<div class="subscription-card">' + copyField('link-' + i, name, value) + qr(target, name) + '</div>'
+  ).join('') + uriFields.map(([name, value], i) =>
+    '<div class="subscription-card">' + copyField('uri-' + i, name, value) + '</div>'
+  ).join('');
+  const nodesHtml = nodeFields.map((f, i) =>
+    '<article class="node-card"><h3>' + e(f.name) + '</h3>' +
+    copyField('nsub-' + i, f.name + ' · 订阅', f.sub) + qr(f.target, f.name) +
+    copyField('nuri-' + i, f.name + ' · 节点', f.uri) + '</article>'
+  ).join('');
+  const html = [
+    '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>节点与订阅</title>',
+    '<style nonce="' + nonce + '">',
+    '*{box-sizing:border-box}',
+    ':root{color-scheme:light}',
+    'body{min-height:100vh;font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;background:radial-gradient(circle at top left,#e0f2fe 0,transparent 34%),#f4f7fb;color:#172437}',
+    'main{width:calc(100% - 32px);max-width:1040px;margin:clamp(16px,4vw,36px) auto;padding:0 0 24px}',
+    'h1,h2,h3,p{margin-top:0}',
+    'h1{margin-bottom:0;font-size:clamp(1.65rem,4vw,2.25rem);line-height:1.15;letter-spacing:-.025em}',
+    'h2{font-size:1.2rem;line-height:1.3;margin-bottom:0}',
+    'h3{font-size:1rem;line-height:1.3;margin:0 0 12px}',
+    '.eyebrow{margin:0 0 6px;color:#526273;font-size:.75rem;font-weight:750;letter-spacing:.1em;text-transform:uppercase}',
+    '.panel-header{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin:0 0 20px}',
+    '.status-pill{display:inline-flex;align-items:center;min-height:32px;padding:4px 12px;border-radius:999px;background:#ecfdf5;color:#166534;font-size:.875rem;font-weight:700;white-space:nowrap}',
+    '.status-pill--warning{background:#fff7ed;color:#9a3412}',
+    '.announcement{display:flex;gap:12px;align-items:flex-start;background:linear-gradient(135deg,#eff6ff,#f0fdf4);border:1px solid #c7ddf7;border-radius:14px;padding:14px 18px;margin:0 0 18px}',
+    '.announcement strong{flex:none;color:#145ad3}',
+    '.announcement p{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}',
+    'section{background:#fff;padding:clamp(16px,3vw,24px);border:1px solid #e1e8f0;border-radius:18px;margin:16px 0;box-shadow:0 8px 24px #1724370a}',
+    '.summary-card{background:linear-gradient(145deg,#fff,#f8fbff)}',
+    '.section-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:18px}',
+    '.section-lead{max-width:42ch;margin:0;color:#526273;font-size:.9rem}',
+    '.stats-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:16px 0}',
+    '.stat-card{min-width:0;padding:14px;border:1px solid #e2e8f0;border-radius:12px;background:#fff}',
+    '.stat-card span{display:block;color:#526273;font-size:.82rem}',
+    '.stat-card strong{display:block;margin-top:4px;color:#172437;font-size:clamp(1rem,2vw,1.3rem);overflow-wrap:anywhere}',
+    '.stat-card--primary{background:#eff6ff;border-color:#bfdbfe}',
+    '.usage-progress{display:block;width:100%;height:14px;margin:14px 0 8px;accent-color:#2563eb}',
+    '.helper{margin:0;color:#526273;font-size:.86rem}',
+    '.copy-grid,.node-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}',
+    '.subscription-card,.node-card{min-width:0;padding:14px;border:1px solid #e1e8f0;border-radius:14px;background:#fbfdff}',
+    '.copy-item label{display:block;margin:0 0 7px;font-size:.9rem;font-weight:650}',
+    '.copy-row{display:flex;align-items:stretch;gap:8px;min-width:0}',
+    '.copy-row input{flex:1 1 auto;min-width:0;width:0;min-height:44px;padding:10px 11px;border:1px solid #bcc8d7;border-radius:8px;background:#fff;color:#172437;font:inherit;font-size:.88rem}',
+    '.copy-row button{flex:0 0 auto;min-width:68px;min-height:44px;padding:9px 13px;border:0;border-radius:8px;background:#145ad3;color:#fff;font:inherit;font-weight:650;cursor:pointer;transition:background-color .15s,transform .15s}',
+    '.copy-row button:hover{background:#0e49b2;transform:translateY(-1px)}',
+    '.qr-details{margin:8px 0 0}',
+    '.qr-details summary{color:#145ad3;font-size:.875rem;font-weight:600;cursor:pointer}',
+    '.qr-details img{display:block;width:160px;height:160px;margin:10px 0 0;background:#fff;border:1px solid #e1e8f0;border-radius:10px}',
+    '#notice{min-height:26px;margin:12px 0 0;color:#166534;font-weight:600}',
+    '.rotate-form button{min-height:44px;padding:10px 16px;border:0;border-radius:9px;background:#145ad3;color:#fff;font:inherit;font-weight:650;cursor:pointer}',
+    ':focus-visible{outline:3px solid #60a5fa;outline-offset:3px}',
+    '@media(max-width:760px){main{width:calc(100% - 24px);margin:16px auto}.stats-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.copy-grid,.node-grid{grid-template-columns:1fr}.panel-header{align-items:flex-start;flex-direction:column}.section-heading{flex-direction:column}.section-lead{max-width:none}}',
+    '@media(max-width:420px){main{width:calc(100% - 20px)}section{padding:16px}.announcement{padding:12px}.copy-row{flex-direction:column}.copy-row button{width:100%}}',
+    '@media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;transition-duration:.01ms!important}}',
+    '</style></head><body><main class="panel-shell">',
+    '<aside class="announcement" aria-label="服务公告"><strong>公告</strong><p>',
+    e(cfg.announcement || '暂无公告'),
+    '</p></aside><header class="panel-header"><div><p class="eyebrow">CF WORKER · 服务面板</p><h1>',
+    e(cfg.country),
+    '</h1></div><span class="' + statusClass + '">' + e(status) + '</span></header>',
+    '<section class="summary-card" aria-labelledby="usage-title"><div class="section-heading"><div><p class="eyebrow">账号概览</p><h2 id="usage-title">流量与有效期</h2></div><p class="section-lead">统计已转发的有效载荷；客户端缓存的订阅标题可能稍后更新。</p></div>',
+    '<div class="stats-grid"><div class="stat-card stat-card--primary"><span>剩余流量</span><strong>',
+    (usage.remaining / GIB).toFixed(2),
+    ' GiB</strong></div><div class="stat-card"><span>总流量</span><strong>',
+    (cfg.total / GIB).toFixed(2),
+    ' GiB</strong></div><div class="stat-card"><span>剩余时间</span><strong>',
+    usage.remainingDays.toFixed(1),
+    ' 天</strong></div><div class="stat-card"><span>到期时间</span><strong>',
+    e(new Date(cfg.expires).toISOString()),
+    '</strong></div></div><label class="sr-only" for="usage-progress">流量使用进度</label><progress id="usage-progress" class="usage-progress" max="',
+    Math.max(cfg.total, 1),
+    '" value="',
+    Math.min(usage.used, cfg.total),
+    '" aria-label="流量使用情况"></progress><p class="helper">额度按实际转发的有效载荷统计。</p></section>',
+    '<section aria-labelledby="subscription-heading"><div class="section-heading"><div><p class="eyebrow">快速复制</p><h2 id="subscription-heading">订阅与节点</h2></div><p class="section-lead">复制订阅导入客户端，或复制单节点链接。请像密码一样保管这些链接。</p></div><div class="copy-grid">',
+    subscriptionsHtml,
+    '</div><p id="notice" role="status" aria-live="polite"></p></section>',
+    '<section aria-labelledby="nodes-heading"><div class="section-heading"><div><p class="eyebrow">节点列表</p><h2 id="nodes-heading">单节点订阅</h2></div><p class="section-lead">每个节点可单独订阅或复制连接 URI。</p></div><div class="node-grid">',
+    nodesHtml,
+    '</div></section>',
+    account?.source === 'user'
+      ? '<section aria-labelledby="rotate-heading"><div class="section-heading"><div><p class="eyebrow">账号安全</p><h2 id="rotate-heading">轮换 UUID</h2></div><p class="section-lead">怀疑 UUID 泄露时可立即作废旧链接；新的链接仅显示一次。</p></div><p class="helper">下次轮换需间隔 ' + cfg.rotateIntervalDays + ' 天。</p><form class="rotate-form" method="post" action="' +
+        e(origin + '/' + cfg.uuid + '/rotate') + '"><button type="submit">轮换我的 UUID</button></form></section>'
+      : '',
+    '</main><script nonce="' + nonce + '">',
+    "document.addEventListener('click',async event=>{const button=event.target instanceof Element?event.target.closest('button[data-copy]'):null;if(!button)return;const input=document.getElementById(button.dataset.copy);const notice=document.getElementById('notice');if(!input||!notice)return;try{await navigator.clipboard.writeText(input.value);notice.textContent=button.getAttribute('aria-label')+'成功';}catch{input.focus();input.select();notice.textContent='复制未自动完成，内容已选中，请按 Ctrl+C 复制';}});",
+    '</script></body></html>'
+  ].join('');
+  return response(html, 200, 'text/html; charset=utf-8', { 'Content-Security-Policy': "default-src 'none'; img-src 'self'; style-src 'nonce-" + nonce + "'; script-src 'nonce-" + nonce + "'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" });
 }
+
+
 
 // All 249 officially assigned ISO 3166-1 alpha-2 country/territory codes,
 // with common Simplified Chinese names. Flags are generated from the code by
