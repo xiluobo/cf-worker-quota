@@ -170,11 +170,13 @@ test('all six subscriptions generate correct node counts and usage metadata', as
 });
 
 test('HTML escapes labels and exposes no external scripts; unknown routes do not access D1', async () => {
-  const e = env({ COUNTRY: '<img src=x onerror=alert(1)>' });
+  const e = env({ COUNTRY: '<img src=x onerror=alert(1)>', ANNOUNCEMENT: '维护通知 <script>alert(1)</script>' });
   const res = await request(e);
   const html = await res.text();
   assert.equal(res.status, 200);
   assert.ok(html.includes('&lt;img')); assert.ok(!html.includes('<img src=x'));
+  assert.ok(html.includes('维护通知 &lt;script&gt;alert(1)&lt;/script&gt;'));
+  assert.ok(!html.includes('维护通知 <script>alert(1)</script>'));
   assert.match(res.headers.get('Content-Security-Policy'), /frame-ancestors 'none'/);
   const calls = e.D1.calls;
   const home = await worker.fetch(new Request('https://worker.example/'), e, context());
@@ -182,6 +184,8 @@ test('HTML escapes labels and exposes no external scripts; unknown routes do not
   assert.equal(home.headers.get('Location'), '/buy');
   assert.equal(e.D1.calls, calls);
   assert.equal((await request(e, '', { method: 'POST' })).status, 405);
+  const defaultPage = await (await request(env())).text();
+  assert.ok(defaultPage.includes('公告</strong><p>暂无公告</p>'));
 });
 
 test('missing/broken D1 fails closed; expired usage remains inspectable', async () => {
