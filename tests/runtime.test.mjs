@@ -21,6 +21,11 @@ test('real workerd serves all subscriptions and D1 prevents concurrent overrun',
     d1Databases: ['D1'] }));
   try {
     const db = await mf.getD1Database('D1');
+    const home = await mf.dispatchFetch('https://worker.example/', { redirect: 'manual' });
+    assert.equal(home.status, 302, 'the normal root page redirects to the purchase page');
+    assert.equal(home.headers.get('Location'), '/buy');
+    assert.equal(home.headers.get('Cache-Control'), 'no-store');
+    assert.equal((await mf.dispatchFetch('https://worker.example/buy')).status, 200);
     const missingTable = await mf.dispatchFetch('https://worker.example/' + UUID);
     assert.equal(missingTable.status, 503);
     assert.match(await missingTable.text(), /schema\.sql/);

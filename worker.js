@@ -774,9 +774,12 @@ function database(env) {
 
 async function handleRequest(request, env, ctx) {
   if (!env || typeof env !== 'object') throw new PublicError('Worker environment unavailable', 503);
-  const cfg = readConfig(env);
   const url = new URL(request.url);
   const ws = request.method === 'GET' && request.headers.get('Upgrade')?.toLowerCase() === 'websocket';
+  if ((request.method === 'GET' || request.method === 'HEAD') && url.pathname === '/' && !ws) {
+    return new Response(null, { status: 302, headers: { Location: '/buy', 'Cache-Control': 'no-store' } });
+  }
+  const cfg = readConfig(env);
   const parts = url.pathname.split('/');
   // Public purchase routes (no UUID in the path): /buy, /buy/order, /order/<id>.
   if (parts[1] === 'buy' || parts[1] === 'order') {

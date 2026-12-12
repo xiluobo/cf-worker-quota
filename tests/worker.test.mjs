@@ -177,7 +177,9 @@ test('HTML escapes labels and exposes no external scripts; unknown routes do not
   assert.ok(html.includes('&lt;img')); assert.ok(!html.includes('<img src=x'));
   assert.match(res.headers.get('Content-Security-Policy'), /frame-ancestors 'none'/);
   const calls = e.D1.calls;
-  assert.equal((await worker.fetch(new Request('https://worker.example/'), e, context())).status, 404);
+  const home = await worker.fetch(new Request('https://worker.example/'), e, context());
+  assert.equal(home.status, 302);
+  assert.equal(home.headers.get('Location'), '/buy');
   assert.equal(e.D1.calls, calls);
   assert.equal((await request(e, '', { method: 'POST' })).status, 405);
 });
