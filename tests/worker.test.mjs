@@ -600,14 +600,14 @@ test('country filtering: buyer sees only their country nodes', async () => {
   assert.equal(Buffer.from(await ownerTy.text(), 'base64').toString('utf8').split('\n').length, 3, 'owner still sees all nodes');
 });
 
-test('/buy shows default plans and the 收款码 placeholder; with PAY_QR_URL it shows the image', async () => {
+test('/buy shows built-in Alipay and WeChat codes; PAY_QR_URL adds a backup image', async () => {
   const e = env({ NODES: 'www.visa.com.sg:80#SG,www.visa.com.tw:443#TW' });
   const html = await (await publicRequest(e, '/buy')).text();
   assert.equal((await publicRequest(e, '/buy')).status, 200);
   for (const text of ['日卡', '周卡', '轻量', '标准', '大流量', '季卡', '年卡', '10G', '50G', '100G', '200G', '500G', '300G', '1000G', '¥3', '¥6', '¥9', '¥16', '¥29', '¥26', '¥89', '新加坡🇸🇬', '台湾🇹🇼']) assert.ok(html.includes(text), 'buy page shows: ' + text);
   const step2 = await (await publicRequest(e, '/buy?plan=2&country=SG')).text();
-  assert.ok(step2.includes('收款码待商家上传'), 'no PAY_QR_URL means a clear placeholder');
-  assert.ok(!step2.includes('<img'), 'no broken image without PAY_QR_URL');
+  assert.ok(step2.includes('支付宝') && step2.includes('微信支付'), 'step 2 shows both payment methods');
+  assert.ok(step2.includes('/payment-qr/alipay.jpg') && step2.includes('/payment-qr/wechat.jpg'), 'step 2 shows both built-in QR images');
   assert.ok(step2.includes('我已付款') && step2.includes('¥9'), 'step 2 shows the amount and the paid button');
   const withQr = await (await publicRequest(env({ NODES: 'www.visa.com.sg:80#SG', PAY_QR_URL: 'https://example.com/pay.png' }), '/buy?plan=2&country=SG')).text();
   assert.ok(withQr.includes('https://example.com/pay.png'), 'step 2 shows the merchant QR image');

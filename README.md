@@ -2,7 +2,7 @@
 
 [中文](README.zh-CN.md) | English
 
-A Cloudflare Worker VLESS-over-WebSocket proxy with **strict D1-based traffic quota** and **expiry control**. It keeps 13 node slots, six subscription formats, country labels and D1 traffic history, and adds a hard traffic cap and an expiry date. The deploy entry is `worker.js` — a single file, covered by tests, that can be pasted into the Cloudflare Worker editor. The desktop source in `reference/desktop-version.js` is for reference only and is not deployed. It also ships a lightweight commercial model: buyers pick a plan and a country on `/buy`, pay by scanning the merchant's 收款码, and the owner approves the order to provision their account.
+A Cloudflare Worker VLESS-over-WebSocket proxy with **strict D1-based traffic quota** and **expiry control**. It keeps 13 node slots, six subscription formats, country labels and D1 traffic history, and adds a hard traffic cap and an expiry date. The deploy entry is `worker.js`; the built-in Alipay and WeChat payment images are stored in `payment-qr.js` and deployed through GitHub Actions. The desktop source in `reference/desktop-version.js` is for reference only and is not deployed. It also ships a lightweight commercial model: buyers pick a plan and a country on `/buy`, pay by scanning the merchant's 收款码, and the owner approves the order to provision their account.
 
 ## Features
 
@@ -51,7 +51,7 @@ After publishing, open `https://<your-domain>/<your-UUID>` on the Worker's real 
 | `pt1`…`pt13` | No | Port per node slot. TLS is bound to the slot (1–7 non-TLS, 8–13 TLS); changing a port does not change its TLS type. |
 | `NODES` | No | Configurable node list; entries separated by newlines, commas, or semicolons, each `host:port#country` (port defaults to 443, country to the `COUNTRY` label; IPv6 must be bracketed, e.g. `[2001:db8::1]:443`). Names are numbered within each country label. When unset, the 13 `ip1`…`ip13` / `pt1`…`pt13` defaults are used. Each node also carries its 2-letter country code, which is what buyer country filtering uses. One Cloudflare Worker variable is capped at 5 KB, so a world-size list can be split across `NODES`, `NODES_2`, … `NODES_32`; present chunks are joined in numeric order and parsed as one list. The built-in world table only supplies labels — `/buy` still offers solely the countries actually present in the node list. |
 | `PLANS` | No | Purchase plans as a JSON array of `{label, traffic_gb, days, price_cny}`. Default is 7 tiers: 日卡 10G/1 day ¥3, 周卡 50G/7 days ¥6, 轻量 100G/30 days ¥9, 标准 200G/30 days ¥16, 大流量 500G/30 days ¥29, 季卡 300G/90 days ¥26, 年卡 1000G/365 days ¥89. Country does not change the price. |
-| `PAY_QR_URL` | No | URL of the 收款码 (payment QR) image shown on `/buy`. Empty means no QR has been uploaded yet and the page shows a placeholder instead of a broken image. Must be an `http(s)` URL. |
+| `PAY_QR_URL` | No | Optional extra backup 收款码 (payment QR) URL shown alongside the built-in Alipay and WeChat codes. Must be an `http(s)` URL. |
 | `TLS_ONLY` | No | `true` makes all subscriptions TLS-only; default `false` keeps all node subscriptions. |
 | `MAX_CONNECTIONS` | No | Concurrent tunnels allowed per buyer UUID; default `3`. Owner UUID is exempt. Best-effort (not exact): tracked in D1 with a ~3 min expiry, so a dead isolate can briefly leave a stale slot. |
 | `ADMIN` | No | Admin second password (plain text). When set, admin pages need the owner UUID **and** this password (login form sets a session cookie; POST actions also accept it as a form field). When unset, the owner UUID alone is enough. |
@@ -78,7 +78,8 @@ Default entries are carried over from the original configuration and are not spe
 | `/UUID/n1`…`/UUID/nN` | Per-node subscription (Base64 single VLESS link) |
 | `/UUID/qr/<ty\|cl\|sb\|pty\|pcl\|psb\|n1…nN>` | SVG QR code for the matching subscription link; lazily loaded, no D1 access |
 | `/` or `/ws` + WebSocket Upgrade | Proxy entry, UUID verified inside the protocol; the legacy `/?ed=2560` path still works |
-| `/buy` | Purchase page: pick a plan and a country, then pay by scanning the 收款码 and submit the order |
+| `/buy` | Purchase page: pick a plan and country, scan the Alipay or WeChat 收款码, then submit the order |
+| `/payment-qr/alipay.jpg`, `/payment-qr/wechat.jpg` | Built-in Alipay and WeChat payment images |
 | `/order/<id>` | Order status page: pending, active (subscription link, QR and single-node links), or rejected |
 | `/UUID/admin/users` | Owner only: read-only list of buyer accounts (UUID truncated, country, quota, expiry, status) |
 | `/UUID/admin/orders` | Owner only: order list with approve / reject actions for pending orders |
@@ -88,10 +89,10 @@ Subscription links contain connection credentials — share them only with peopl
 ## Commercial model (lightweight)
 
 - **Plans** (default, configurable via `PLANS`): 日卡 10G / 1 day — ¥3; 周卡 50G / 7 days — ¥6; 轻量 100G / 30 days — ¥9; 标准 200G / 30 days — ¥16; 大流量 500G / 30 days — ¥29; 季卡 300G / 90 days — ¥26; 年卡 1000G / 365 days — ¥89. Traffic and expiry start at activation. Country does not change the price.
-- **Flow**: the buyer opens `/buy`, picks a plan and a country, scans the merchant's 收款码 (`PAY_QR_URL`; a placeholder is shown until the merchant uploads one), optionally enters the payment transaction number, and clicks 我已付款. That creates a pending order (`orders` table) and redirects to `/order/<id>`, which only the holder of that order id can use to see the subscription.
+- **Flow**: the buyer opens `/buy`, picks a plan and a country, scans either built-in Alipay or WeChat code, optionally enters the payment transaction number, and clicks 我已付款. That creates a pending order (`orders` table) and redirects to `/order/<id>`, which only the holder of that order id can use to see the subscription. Optional `PAY_QR_URL` adds a backup QR image.
 - **Approval is manual**: the owner opens `/UUID/admin/orders` and approves the order after confirming the payment. Approval generates the buyer's UUID, inserts their `users` row (quota = plan traffic, expiry = approval time + plan days, country = order country), and marks the order active. Approving twice provisions only once. Rejecting marks the order rejected.
 - **Per-buyer behaviour**: a buyer's subscription endpoints (`/ty`, `/cl`, `/sb` and the TLS variants) and single-node endpoints (`/n1`…`/nN`) only include nodes of their country; numbering follows the filtered list. Their status page and node names show their own remaining traffic and expiry. The owner UUID is unaffected and still sees all nodes with the global quota.
-- **Payment is semi-automatic in this version**: the 收款码 is a static image the merchant uploads; there is no WeChat/Alipay merchant API, no webhook, and no automatic payment confirmation. Merchant auto-confirm is the next step and needs merchant accounts plus API credentials.
+- **Payment is semi-automatic in this version**: the built-in Alipay and WeChat codes are static images; there is no merchant API, webhook, or automatic payment confirmation. The owner must check and approve each payment manually.
 - **Caveats**: the order id is the only credential for `/order/<id>` — treat it as a private link. A country is only offered on `/buy` when at least one node in `NODES` resolves to that country code; with the 13 default nodes (all one country) only that country is offered.
 
 ## Security additions

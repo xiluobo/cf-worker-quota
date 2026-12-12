@@ -24,6 +24,8 @@
 // Those reported exceptions are uncaught and can still become error 1101, so
 // listeners and timers must not throw.
 
+import { PAYMENT_QR_IMAGES } from './payment-qr.js';
+
 const GIB = 1024 ** 3;
 const MAX_QUEUE = 2 * 1024 ** 2;
 const CHUNK = 64 * 1024;
@@ -147,9 +149,8 @@ export function parsePlans(input) {
   }));
 }
 
-// URL of the 收款码 (payment QR) image shown on /buy. Empty means no QR has
-// been uploaded yet; the page shows a placeholder instead of a broken image.
-// Must be an http(s) URL; anything else is a config error.
+// Optional extra 收款码 (payment QR) image shown alongside the built-in
+// Alipay and WeChat images. Must be an http(s) URL; anything else is a config error.
 function parsePayQrUrl(value) {
   const s = String(value || '').trim();
   if (!s) return '';
@@ -782,8 +783,8 @@ async function handleRequest(request, env, ctx) {
   }
   const cfg = readConfig(env);
   const parts = url.pathname.split('/');
-  // Public purchase routes (no UUID in the path): /buy, /buy/order, /order/<id>.
-  if (parts[1] === 'buy' || parts[1] === 'order') {
+  // Public purchase routes and static payment QR images (no UUID in the path).
+  if (parts[1] === 'buy' || parts[1] === 'order' || parts[1] === 'payment-qr') {
     if (ws) return response('Not found', 404);
     return handlePublic(request, env, cfg, url, parts);
   }
@@ -950,6 +951,11 @@ function simplePage(title, body, imgSrc = "'none'", cspExtra = '', pageClass = '
     'td,th{border-bottom:1px solid #e3e9f0;padding:10px 8px;text-align:left;vertical-align:top}',
     '.table-wrap{overflow:auto;overscroll-behavior-x:contain;border:1px solid #e3e9f0;border-radius:10px}',
     '.qr{border:2px dashed #bcc8d7;border-radius:12px;padding:20px;text-align:center;color:#526273}',
+    '.qr-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:14px;margin:18px 0}',
+    '.qr-card{min-width:0;border:1px solid #dce5ef;border-radius:12px;padding:14px;background:#f8fafc;text-align:center}',
+    '.qr-card h2,.qr-extra h2{margin:0 0 8px;font-size:1.05rem}',
+    '.qr-card img{display:block;width:100%;max-width:320px;max-height:420px;object-fit:contain;margin:0 auto;border-radius:8px}',
+    '.qr-extra{margin-top:14px}',
     '.qr img{display:block;max-width:260px;width:100%;height:auto;margin:10px auto 0}',
     'details{margin:8px 0}',
     'summary{cursor:pointer;color:#145ad3;font-weight:600}',
@@ -1005,6 +1011,11 @@ function redirect303(location) {
 }
 
 async function handlePublic(request, env, cfg, url, parts) {
+  if (parts[1] === 'payment-qr') {
+    if (parts.length !== 3 || !['alipay.jpg', 'wechat.jpg'].includes(parts[2])) return response('Not found', 404);
+    if (request.method !== 'GET' && request.method !== 'HEAD') return response('Method not allowed', 405, undefined, { Allow: 'GET, HEAD' });
+    return paymentQrResponse(request, parts[2] === 'alipay.jpg' ? 'alipay' : 'wechat');
+  }
   if (parts[1] === 'buy') {
     if (parts.length === 2 && request.method === 'GET') return renderBuyPage(cfg, url);
     if (parts.length === 3 && parts[2] === 'order' && request.method === 'POST') return createOrderEndpoint(request, cfg, database(env), url);
@@ -1021,6 +1032,16 @@ async function handlePublic(request, env, cfg, url, parts) {
 
 // /buy step 1: pick a plan and a country (GET form). Step 2 (plan + country in
 // the query): show the amount and the 收款码, then the "我已付款" form.
+function paymentQrResponse(request, provider) {
+  const base64 = PAYMENT_QR_IMAGES[provider];
+  if (!base64) return response('Not found', 404);
+  const bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+  return response(request.method === 'HEAD' ? null : bytes, 200, 'image/jpeg', {
+    'Cache-Control': 'public, max-age=3600',
+    'Content-Length': String(bytes.byteLength)
+  });
+}
+
 function renderBuyPage(cfg, url) {
   const e = escapeHTML;
   const countries = nodeCountries(cfg.nodes);
@@ -1030,9 +1051,12 @@ function renderBuyPage(cfg, url) {
   const plan = Number.isInteger(planIndex) ? cfg.plans[planIndex] : undefined;
   const country = countries.find(c => c.code === countryCode) || null;
   if (plan && country) {
-    const qr = cfg.payQrUrl
-      ? `<div class="qr"><img src="${e(cfg.payQrUrl)}" alt="收款码"></div>`
-      : `<div class="qr">收款码待商家上传</div>`;
+    const qr = `<div class="qr-grid" aria-label="选择支付方式">
+      <article class="qr-card"><h2>支付宝</h2><img src="/payment-qr/alipay.jpg" alt="支付宝收款码"></article>
+      <article class="qr-card"><h2>微信支付</h2><img src="/payment-qr/wechat.jpg" alt="微信支付收款码"></article>
+    </div>` + (cfg.payQrUrl
+      ? `<div class="qr qr-extra"><h2>备用收款码</h2><img src="${e(cfg.payQrUrl)}" alt="备用收款码"></div>`
+      : '');
     // Turnstile widget, only when a site key is set. Its script and iframe
     // need their origins in the page CSP (passed as cspExtra).
     const turnstile = cfg.turnstileSiteKey
