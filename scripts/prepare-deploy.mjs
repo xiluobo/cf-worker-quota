@@ -5,7 +5,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-export const WORKER_NAME = 'cf-worker-quota';
+export const WORKER_NAME = 'q-vless';
 export const DEPLOY_ENTRY = '../worker.js';
 
 // Keep production's preferred nodes and fallback egress reproducible from the
