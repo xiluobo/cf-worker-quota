@@ -1887,7 +1887,7 @@ function renderPage(cfg, usage, origin, displayNodes, statusOverride = null, acc
   const copyField = (id, label, value) => '<div class="copy-item"><label for="' + e(id) + '">' + e(label) +
     '</label><div class="copy-row"><input id="' + e(id) + '" readonly spellcheck="false" value="' + e(value) +
     '"><button type="button" data-copy="' + e(id) + '" aria-label="复制' + e(label) + '">复制</button></div></div>';
-  const qr = (target, label) => '<details class="qr-details"><summary>显示' + e(label) + '二维码</summary><img loading="lazy" width="160" height="160" alt="' +
+  const qr = (target, label) => '<details><summary>二维码</summary><img loading="lazy" width="160" height="160" alt="二维码" aria-label="' +
     e(label) + '二维码" src="' + e(origin + '/' + cfg.uuid + '/qr/' + target) + '"></details>';
   const subscriptionsHtml = subFields.map(([name, value, target], i) =>
     '<div class="subscription-card">' + copyField('link-' + i, name, value) + qr(target, name) + '</div>'
@@ -1935,9 +1935,9 @@ function renderPage(cfg, usage, origin, displayNodes, statusOverride = null, acc
     '.copy-row input{flex:1 1 auto;min-width:0;width:0;min-height:44px;padding:10px 11px;border:1px solid #bcc8d7;border-radius:8px;background:#fff;color:#172437;font:inherit;font-size:.88rem}',
     '.copy-row button{flex:0 0 auto;min-width:68px;min-height:44px;padding:9px 13px;border:0;border-radius:8px;background:#145ad3;color:#fff;font:inherit;font-weight:650;cursor:pointer;transition:background-color .15s,transform .15s}',
     '.copy-row button:hover{background:#0e49b2;transform:translateY(-1px)}',
-    '.qr-details{margin:8px 0 0}',
-    '.qr-details summary{color:#145ad3;font-size:.875rem;font-weight:600;cursor:pointer}',
-    '.qr-details img{display:block;width:160px;height:160px;margin:10px 0 0;background:#fff;border:1px solid #e1e8f0;border-radius:10px}',
+    'details{margin:8px 0 0}',
+    'details summary{color:#145ad3;font-size:.875rem;font-weight:600;cursor:pointer}',
+    'details img{display:block;width:160px;height:160px;margin:10px 0 0;background:#fff;border:1px solid #e1e8f0;border-radius:10px}',
     '#notice{min-height:26px;margin:12px 0 0;color:#166534;font-weight:600}',
     '.rotate-form button{min-height:44px;padding:10px 16px;border:0;border-radius:9px;background:#145ad3;color:#fff;font:inherit;font-weight:650;cursor:pointer}',
     ':focus-visible{outline:3px solid #60a5fa;outline-offset:3px}',
