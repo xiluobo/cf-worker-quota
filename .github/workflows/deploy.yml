@@ -6,7 +6,6 @@ on:
     # must not redeploy the Worker. Only code paths run this workflow.
     paths:
       - 'worker.js'
-      - 'payment-qr.js'
       - 'tests/**'
       - 'schema.sql'
       - 'package.json'

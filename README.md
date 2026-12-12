@@ -2,7 +2,7 @@
 
 [中文](README.zh-CN.md) | English
 
-A Cloudflare Worker VLESS-over-WebSocket proxy with **strict D1-based traffic quota** and **expiry control**. It keeps 13 node slots, six subscription formats, country labels and D1 traffic history, and adds a hard traffic cap and an expiry date. The deploy entry is `worker.js`; the built-in Alipay and WeChat payment images are stored in `payment-qr.js` and deployed through GitHub Actions. The desktop source in `reference/desktop-version.js` is for reference only and is not deployed. It also ships a lightweight commercial model: buyers pick a plan and a country on `/buy`, pay by scanning the merchant's 收款码, and the owner approves the order to provision their account.
+A Cloudflare Worker VLESS-over-WebSocket proxy with **strict D1-based traffic quota** and **expiry control**. It keeps 13 node slots, six subscription formats, country labels and D1 traffic history, and adds a hard traffic cap and an expiry date. The deploy entry is `worker.js`; the built-in Alipay and WeChat payment images are bundled in `worker.js` and deployed through GitHub Actions. The desktop source in `reference/desktop-version.js` is for reference only and is not deployed. It also ships a lightweight commercial model: buyers pick a plan and a country on `/buy`, pay by scanning the merchant's 收款码, and the owner approves the order to provision their account.
 
 ## Features
 

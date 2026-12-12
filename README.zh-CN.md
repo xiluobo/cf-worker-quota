@@ -2,7 +2,7 @@
 
 # cf-worker-quota 改进版
 
-这是一个基于 Cloudflare Worker 的 VLESS 代理：保留 VLESS over WebSocket、13 组节点、六种订阅、国家标签、D1 历史流量，并补全流量上限及到期控制。部署入口为 `worker.js`，支付宝和微信收款码资源位于 `payment-qr.js`，通过 GitHub Actions 工作流部署。桌面版源码位于 `reference/desktop-version.js`，仅供对照参考，不参与部署。另带一个轻量商业版：买家在 `/buy` 选套餐和国家，扫商家收款码付款，商家在管理页确认后开通账号。
+这是一个基于 Cloudflare Worker 的 VLESS 代理：保留 VLESS over WebSocket、13 组节点、六种订阅、国家标签、D1 历史流量，并补全流量上限及到期控制。部署入口为 `worker.js`，支付宝和微信收款码图片已内嵌在 `worker.js`，通过 GitHub Actions 工作流部署。桌面版源码位于 `reference/desktop-version.js`，仅供对照参考，不参与部署。另带一个轻量商业版：买家在 `/buy` 选套餐和国家，扫商家收款码付款，商家在管理页确认后开通账号。
 
 ## 部署到现有 Worker
 
