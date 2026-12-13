@@ -46,27 +46,23 @@ test('qrToSVG returns inline SVG', () => {
   assert.ok(!svg.includes('<image') && !svg.includes('href='), 'no external resource in QR svg');
 });
 
-test('page links lazy QR images for subscriptions only; QR route serves SVG without D1', async () => {
+test('page has no subscription QR images; subscription QR routes return 410', async () => {
   const res = await worker.fetch(new Request('https://worker.example/' + UUID), env(), context());
   assert.equal(res.status, 200);
   const html = await res.text();
-  // 6 个组合订阅 + 13 个单节点订阅 = 19 个二维码（按需加载，页面本身不再计算二维码）
-  const count = (html.match(/<details><summary>二维码<\/summary><img loading="lazy"/g) || []).length;
-  assert.equal(count, 19, 'page has 19 QR codes for subscription links');
-  assert.match(res.headers.get('Content-Security-Policy'), /img-src 'self'/);
-  assert.ok(html.includes('vless://'), 'page still lists node URIs');
+  assert.ok(!html.includes('/qr/'), 'direct-node page links no subscription QR images');
+  assert.ok(!/\/(?:ty|pty|cl|pcl|sb|psb|n\d+)\b/.test(html));
+  assert.ok(html.includes('vless://'), 'page still lists direct node URIs');
   const noDb = env({ D1: null });
-  for (const target of ['ty', 'cl', 'sb', 'pty', 'pcl', 'psb', 'n1', 'n13']) {
+  for (const target of ['ty', 'cl', 'sb', 'pty', 'pcl', 'psb', 'n1', 'n13', 'n14']) {
     const qr = await worker.fetch(new Request('https://worker.example/' + UUID + '/qr/' + target), noDb, context());
-    assert.equal(qr.status, 200, target);
-    assert.match(qr.headers.get('Content-Type'), /image\/svg\+xml/);
-    const svg = await qr.text();
-    assert.equal(svg, mod.qrToSVG('https://worker.example/' + UUID + '/' + target));
+    assert.equal(qr.status, 410, target);
+    assert.equal(await qr.text(), 'Subscription links disabled', target);
   }
-  for (const bad of ['/qr/x', '/qr/n14', '/qr/usage']) {
+  for (const bad of ['/qr/x', '/qr/usage']) {
     assert.equal((await worker.fetch(new Request('https://worker.example/' + UUID + bad), noDb, context())).status, 404, bad);
   }
-  assert.equal((await worker.fetch(new Request('https://worker.example/22222222-2222-4222-8222-222222222222/qr/ty'), noDb, context())).status, 404);
+  assert.equal((await worker.fetch(new Request('https://worker.example/22222222-2222-4222-8222-222222222222/qr/ty'), noDb, context())).status, 410);
 });
 
 test('handler never throws: missing env, broken D1 and missing table give clear errors', async () => {

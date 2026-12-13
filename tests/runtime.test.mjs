@@ -15,7 +15,7 @@ export default { async fetch(request, env, ctx) {
   return app.fetch(request, env, ctx);
 }};`;
 
-test('real workerd serves all subscriptions and D1 prevents concurrent overrun', { timeout: 60000 }, async () => {
+test('real workerd serves direct nodes, disables subscriptions and D1 prevents concurrent overrun', { timeout: 60000 }, async () => {
   const mf = new Miniflare(convertV4MiniflareOptions({ cf: false, modules: true, script, compatibilityDate: '2026-09-30',
     bindings: { UUID, TOTAL_TRAFFIC: '1', EXPIRE_DATE: '2099-12-31', COUNTRY: 'JP' },
     d1Databases: ['D1'] }));
@@ -30,16 +30,18 @@ test('real workerd serves all subscriptions and D1 prevents concurrent overrun',
     assert.equal(missingTable.status, 503);
     assert.match(await missingTable.text(), /schema\.sql/);
     const qr = await mf.dispatchFetch('https://worker.example/' + UUID + '/qr/n1');
-    assert.equal(qr.status, 200, 'qr does not need D1');
-    assert.match(qr.headers.get('content-type') || '', /image\/svg\+xml/);
-    assert.match(await qr.text(), /^<svg /);
+    assert.equal(qr.status, 410, 'subscription QR is disabled without D1');
+    assert.equal(await qr.text(), 'Subscription links disabled');
     assert.equal((await mf.dispatchFetch('https://worker.example/' + UUID + '/qr/usage')).status, 404);
     await db.prepare('CREATE TABLE traffic (uuid TEXT PRIMARY KEY, used_bytes INTEGER DEFAULT 0, updated_at INTEGER)').run();
-    for (const path of ['', '/ty', '/pty', '/cl', '/pcl', '/sb', '/psb', '/usage']) {
+    for (const path of ['', '/usage']) {
       const res = await mf.dispatchFetch('https://worker.example/' + UUID + path);
       assert.equal(res.status, 200, path);
-      const text = await res.text();
-      if (path.endsWith('ty')) assert.match(Buffer.from(text,'base64').toString(), /vless:\/\//);
+      if (!path) assert.match(await res.text(), /vless:\/\//, 'status page carries direct nodes');
+    }
+    for (const path of ['/ty', '/pty', '/cl', '/pcl', '/sb', '/psb', '/n1', '/qr/ty']) {
+      const res = await mf.dispatchFetch('https://worker.example/' + UUID + path);
+      assert.equal(res.status, 410, path);
     }
     const results = await Promise.all(Array.from({length:20},()=>mf.dispatchFetch('https://worker.example/__test/charge')));
     assert.equal(results.filter(r=>r.status===200).length,10);

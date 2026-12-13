@@ -41,7 +41,7 @@ const DEFAULT_HOSTS = ['www.visa.com', 'cis.visa.com', 'africa.visa.com', 'www.v
 const DEFAULT_PORTS = [80, 8080, 8880, 2052, 2082, 2086, 2095, 443, 8443, 2053, 2083, 2087, 2096];
 // Ports that imply TLS for a configurable node entry (Cloudflare HTTPS ports).
 const TLS_PORTS = new Set([443, 8443, 2053, 2083, 2087, 2096]);
-const TYPES = new Set(['', 'ty', 'pty', 'cl', 'pcl', 'sb', 'psb', 'usage']);
+const SUBSCRIPTION_TYPES = new Set(['ty', 'pty', 'cl', 'pcl', 'sb', 'psb']);
 
 class PublicError extends Error {
   constructor(message, status = 400) { super(message); this.name = 'PublicError'; this.status = status; }
@@ -597,14 +597,14 @@ export async function isUsageSpike(db, user, threshold, windowMs) {
 }
 
 // Display name for a node: country-flag base name plus live remaining traffic
-// and expiry date when usage is available (e.g. `美国🇺🇸-1 | 剩99.85G | 2027-12-31`).
-// The values are current when the subscription is fetched; clients cache the
-// subscription, so they lag until the next update. Without usage the plain
+// and expiry date when usage is available (e.g. `美国🇺🇸-1 | 剩99.85G/共100.00G | 2027-12-31`).
+// Traffic is the account's shared quota, not a separate allowance per node.
+// The values are current when the page is rendered. Without usage the plain
 // base name is returned.
 export function displayName(node, usage) {
   if (!usage) return node.name;
   const date = new Date(usage.expires).toISOString().slice(0, 10);
-  return `${node.name} | 剩${(usage.remaining / GIB).toFixed(2)}G | ${date}`;
+  return `${node.name} | 剩${(usage.remaining / GIB).toFixed(2)}G/共${(usage.total / GIB).toFixed(2)}G | ${date}`;
 }
 
 export function withDisplayNames(nodes, usage) {
@@ -617,6 +617,14 @@ export function parseSingleNode(kind, count = DEFAULT_HOSTS.length) {
   if (!m) return -1;
   const i = Number(m[1]);
   return i >= 1 && i <= count ? i - 1 : -1;
+}
+
+function isSubscriptionKind(kind) {
+  return SUBSCRIPTION_TYPES.has(kind) || /^n\d+$/.test(kind || '');
+}
+
+function directNodes(cfg, nodes) {
+  return cfg.tlsOnly ? nodes.filter(n => n.tls) : nodes;
 }
 
 // Each statement is atomic across concurrent connections and Worker isolates.
@@ -820,20 +828,13 @@ async function handleRequest(request, env, ctx) {
     return openTunnel(request, cfg, database(env), ctx);
   }
   if (parts.length < 2 || !UUID_RE.test(parts[1])) return response('Not found', 404);
-  // QR images: the owner UUID is in env, so the owner's QR never needs D1
-  // (the status page links to QR images lazily and they must render even
-  // when D1 is down or its tables are missing). A buyer UUID must resolve
-  // in D1; without D1, or for an unknown UUID, fail closed with 404.
-  if (kind === 'qr' && parts.length === 4) {
-    const uuid = parts[1].toLowerCase();
-    if (equalUUID(uuid, cfg.uuid)) return qrResponse(cfg, url, parts[3], uuid);
-    let account;
-    try {
-      account = await resolveAccount(database(env), cfg, uuid);
-    } catch { return response('Not found', 404); }
-    if (!account) return response('Not found', 404);
-    return qrResponse(effectiveConfig(cfg, account), url, parts[3], uuid);
-  }
+  // Subscription links are permanently disabled for every account. Return
+  // 410 before any account lookup so old client subscriptions fail clearly
+  // and this route reveals nothing about whether a UUID exists.
+  if ((parts.length === 3 && isSubscriptionKind(kind))
+    || (kind === 'qr' && parts.length === 4 && isSubscriptionKind(parts[3])))
+    return response('Subscription links disabled', 410);
+  if (kind === 'qr') return response('Not found', 404);
   const db = database(env);
   let account;
   try { account = await resolveAccount(db, cfg, parts[1].toLowerCase()); } catch (error) { throw storageError(error); }
@@ -849,67 +850,30 @@ async function handleRequest(request, env, ctx) {
     if (request.method !== 'POST') return response('Method not allowed', 405, undefined, { Allow: 'POST' });
     return handleSelfRotate(request, db, cfg, account, url);
   }
-  // Node-number validity is checked against this account's (possibly filtered) node list.
-  if (parts.length > 3 || (!TYPES.has(kind) && parseSingleNode(kind, rcfg.nodes.length) < 0)) return response('Not found', 404);
+  if (parts.length > 3 || (kind && kind !== 'usage')) return response('Not found', 404);
   if (kind === 'usage') return response(JSON.stringify(usage), 200, 'application/json; charset=utf-8');
-  // The status page stays inspectable when the account is unusable; the
-  // subscription endpoints are blocked instead.
+  // The status page stays inspectable when the account is unusable.
   const blocked = account.status !== 'active' ? 'Account disabled'
     : usage.expired ? 'Subscription expired' : usage.exhausted ? 'Quota exhausted' : null;
-  const host = url.hostname;
-  const headers = {
-    // Legacy usage has no directional split. Report its aggregate as download.
-    'Subscription-Userinfo': `upload=0; download=${usage.used}; total=${rcfg.total}; expire=${Math.floor(rcfg.expires / 1000)}`,
-    'Profile-Update-Interval': '6', 'Profile-Title': 'base64:' + utf8Base64(rcfg.country + ' | 剩' + (usage.remaining / GIB).toFixed(2) + 'G | ' + new Date(rcfg.expires).toISOString().slice(0, 10)),
-    'Profile-Web-Page-Url': url.origin + '/' + rcfg.uuid
-  };
-  // Display names carry live remaining traffic and expiry; node host/port/tls unchanged.
-  const displayNodes = withDisplayNames(rcfg.nodes, usage);
-  if (!kind) return renderPage(rcfg, usage, url.origin, displayNodes, account.status !== 'active' ? '已停用' : null, account);
-  if (blocked) {
-    if (usage.exhausted) await auditLog(db, 'quota_block', account.uuid, 'quota exhausted', clientIP(request), account.uuid);
-    return response(blocked, 403);
-  }
-  // Subscription-fetch rate limit (the status page, /usage and QR return
-  // earlier and are not counted). A missing rate_limits table fails open.
-  try {
-    await checkRateLimit(db, 'sub:' + account.uuid, cfg.subFetchLimit, cfg.subFetchWindowMs);
-  } catch (error) {
-    if (error instanceof PublicError && error.status === 429) throw error;
-  }
+  if (usage.exhausted && account.status === 'active' && !usage.expired)
+    await auditLog(db, 'quota_block', account.uuid, 'quota exhausted', clientIP(request), account.uuid);
   // Buyer observability (owner exempt): an hourly usage mark for the spike
-  // flag, and the IP/region binding. Both are best-effort and never throw.
-  if (account.source === 'user') {
+  // flag, and the IP/region binding. This used to run on subscription
+  // fetches; the direct-node status page is now the buyer's entry point.
+  // Both are best-effort and never throw.
+  if (!blocked && account.source === 'user') {
     await recordUsageMark(db, account.uuid, account.used);
     await recordIpBinding(db, account.uuid, clientIP(request), clientCountry(request));
   }
-  const single = parseSingleNode(kind, displayNodes.length);
-  if (single >= 0) return response(utf8Base64(vlessURI(rcfg, host, displayNodes[single])), 200, undefined, headers);
-  const nodes = displayNodes.filter(n => !(rcfg.tlsOnly || kind.startsWith('p')) || n.tls);
-  if (kind.endsWith('ty')) return response(utf8Base64(nodes.map(n => vlessURI(rcfg, host, n)).join('\n')), 200, undefined, headers);
-  if (kind.endsWith('cl')) return response(clashConfig(rcfg, host, nodes), 200, 'text/yaml; charset=utf-8', headers);
-  return response(JSON.stringify(singboxConfig(rcfg, host, nodes), null, 2), 200, 'application/json; charset=utf-8', headers);
-}
-
-// /UUID/qr/<ty|cl|sb|pty|pcl|psb|n1..nN> -> SVG QR code of that subscription link. No D1 access.
-const QR_TARGETS = new Set(['ty', 'cl', 'sb', 'pty', 'pcl', 'psb']);
-function qrResponse(cfg, url, target, uuid) {
-  if (!QR_TARGETS.has(target) && parseSingleNode(target, cfg.nodes.length) < 0) return response('Not found', 404);
-  let svg;
-  try { svg = qrToSVG(url.origin + '/' + uuid + '/' + target); }
-  catch (error) {
-    if (String(error?.message || '').includes('too long')) throw new PublicError('Subscription link is too long to encode as a QR code', 400);
-    throw error;
-  }
-  return response(svg, 200, 'image/svg+xml; charset=utf-8',
-    { 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'" });
+  const displayNodes = withDisplayNames(directNodes(rcfg, rcfg.nodes), usage);
+  return renderPage(rcfg, usage, url.origin, displayNodes, account.status !== 'active' ? '已停用' : null, account);
 }
 
 // ---- Buyer self-service UUID rotation (POST /<uuid>/rotate) ----
 // Buyer self-service UUID rotation: POST /<uuid>/rotate. The owner UUID
 // cannot rotate here (it lives in env). Limited to once per
 // ROTATE_INTERVAL_DAYS (default 30) and to a few attempts per hour, so it
-// cannot be spammed. Returns a page showing the new UUID and subscription.
+// cannot be spammed. Returns a page showing the new UUID and status-page entry.
 async function handleSelfRotate(request, db, cfg, account, url) {
   const e = escapeHTML;
   if (account.source !== 'user') throw new PublicError('The owner UUID cannot be rotated here', 403);
@@ -930,11 +894,10 @@ async function handleSelfRotate(request, db, cfg, account, url) {
   let next;
   try { next = await rotateUserUuid(db, account.uuid); } catch (error) { throw storageError(error); }
   await auditLog(db, 'self_rotate', account.uuid, 'rotated to ' + next.slice(0, 8) + '…', ip);
-  const sub = url.origin + '/' + next + '/ty';
-  return simplePage('UUID 已轮换', `<section><p>旧 UUID 已立即失效，请更新你的订阅。</p>
+  const statusPage = url.origin + '/' + next;
+  return simplePage('UUID 已轮换', `<section><p>旧 UUID 已立即失效，请打开新的节点页重新复制直接节点。</p>
   <label>新 UUID</label><input readonly value="${e(next)}">
-  <label>新通用订阅</label><input readonly value="${e(sub)}">
-  <details><summary>新订阅二维码</summary><img loading="lazy" width="160" height="160" alt="订阅二维码" src="${e(url.origin + '/' + next + '/qr/ty')}"></details>
+  <label>新节点页</label><input readonly value="${e(statusPage)}">
   <p><small>下次轮换需间隔 ${cfg.rotateIntervalDays} 天。</small></p></section>`, "'self'");
 }
 
@@ -1157,20 +1120,18 @@ async function renderOrderPage(request, cfg, db, url, orderId) {
   if (!order) return response('Not found', 404);
   const head = `<section><p>订单号：${e(order.id)}<br>套餐：${e(order.plan_label)} · ${order.traffic_gb}G / ${order.days}天<br>国家：${e(countryLabel(order.country))}<br>金额：¥${order.amount_cny}${order.buyer_txn ? '<br>交易单号：' + e(order.buyer_txn) : ''}<br>下单时间：${e(new Date(order.created_ms).toISOString())}</p>`;
   if (order.status === 'pending')
-    return simplePage('订单待确认', head + `<p><strong>等待商家确认收款。</strong></p><p><small>请保留此页面；商家确认后刷新即可看到订阅链接。</small></p></section>`);
+    return simplePage('订单待确认', head + `<p><strong>等待商家确认收款。</strong></p><p><small>请保留此页面；商家确认后刷新即可看到直接节点。</small></p></section>`);
   if (order.status === 'rejected')
     return simplePage('订单未通过', head + `<p><strong>订单未通过审核。</strong></p><p><small>如有疑问请联系商家。</small></p></section>`);
   let account = null;
   try { account = order.uuid ? await resolveAccount(db, cfg, order.uuid) : null; } catch (error) { throw storageError(error); }
   if (!account) return simplePage('订单已开通', head + `<p>账号未找到，请联系商家。</p></section>`);
   const usage = accountUsage(account);
-  const nodes = withDisplayNames(effectiveConfig(cfg, account).nodes, usage);
-  const sub = url.origin + '/' + account.uuid + '/ty';
-  const nodeLinks = nodes.map((n, i) => `<label>${e(n.name)} · 订阅</label><input readonly value="${e(url.origin + '/' + account.uuid + '/n' + (i + 1))}">`).join('');
-  return simplePage('订单已开通', head + `<p><strong>已开通：</strong>剩余 ${(usage.remaining / GIB).toFixed(2)}G · 到期 ${e(new Date(account.expires).toISOString().slice(0, 10))}</p>
-  <label>通用订阅</label><input readonly value="${e(sub)}">
-  <details><summary>订阅二维码</summary><img loading="lazy" width="160" height="160" alt="订阅二维码" src="${e(url.origin + '/' + account.uuid + '/qr/ty')}"></details>
-  ${nodeLinks}</section>`, "'self'");
+  const rcfg = effectiveConfig(cfg, account);
+  const nodes = withDisplayNames(directNodes(rcfg, rcfg.nodes), usage);
+  const nodeLinks = nodes.map(n => `<label>${e(n.name)} · 节点</label><input readonly value="${e(vlessURI(rcfg, url.hostname, n))}">`).join('');
+  return simplePage('订单已开通', head + `<p><strong>已开通：</strong>剩余 ${(usage.remaining / GIB).toFixed(2)}G / 共 ${(usage.total / GIB).toFixed(2)}G · 到期 ${e(new Date(account.expires).toISOString().slice(0, 10))}</p>
+  ${nodeLinks || '<p>该国家暂无可用节点，请联系商家。</p>'}</section>`);
 }
 
 // ---- Admin (owner UUID only) ----
@@ -1327,8 +1288,8 @@ async function adminUserAction(request, db, cfg, url) {
       const e = escapeHTML;
       return simplePage('UUID 已轮换', `<section><p>用户 ${e(uuid.slice(0, 8))}… 的 UUID 已轮换，旧 UUID 立即失效。</p>
       <label>新 UUID</label><input readonly value="${e(next)}">
-      <label>新通用订阅</label><input readonly value="${e(url.origin + '/' + next + '/ty')}"></section>
-      <p><small>请把新 UUID / 订阅发给买家。刷新此页会再次轮换。</small></p><p><a href="users">返回用户管理</a></p>`);
+      <label>新节点页</label><input readonly value="${e(url.origin + '/' + next)}"></section>
+      <p><small>请把新 UUID / 节点页发给买家。刷新此页会再次轮换。</small></p><p><a href="users">返回用户管理</a></p>`);
     }
     if (action === 'disable' || action === 'enable') {
       const status = action === 'disable' ? 'disabled' : 'active';
@@ -1932,32 +1893,19 @@ function renderPage(cfg, usage, origin, displayNodes, statusOverride = null, acc
   const e = escapeHTML;
   const status = statusOverride || (usage.expired ? '已到期' : usage.exhausted ? '流量已用尽' : '可用');
   const statusClass = statusOverride || usage.expired || usage.exhausted ? 'status-pill status-pill--warning' : 'status-pill';
-  const links = [['通用订阅', 'ty'], ['Clash Meta', 'cl'], ['Sing-box', 'sb'], ['通用订阅 · 仅 TLS', 'pty'], ['Clash Meta · 仅 TLS', 'pcl'], ['Sing-box · 仅 TLS', 'psb']];
-  const single = [{ host: cfg.cdnip, port: 8443, tls: true, name: cfg.country }];
-  if (!cfg.tlsOnly) single.push({ host: cfg.cdnip, port: 8880, tls: false, name: cfg.country });
-  const subFields = links.map(([name, suffix]) => [name, origin + '/' + cfg.uuid + '/' + suffix, suffix]);
   const host = new URL(origin).hostname;
-  const uriFields = single.map(n => [n.tls ? '单节点 · TLS' : '单节点 · 非 TLS', vlessURI(cfg, host, n)]);
-  const nodeFields = (displayNodes || cfg.nodes).map((n, i) => ({
-    name: n.name, sub: origin + '/' + cfg.uuid + '/n' + (i + 1), target: 'n' + (i + 1), uri: vlessURI(cfg, host, n)
+  const nodeFields = (displayNodes || directNodes(cfg, cfg.nodes)).map(n => ({
+    name: n.name, uri: vlessURI(cfg, host, n)
   }));
   const copyField = (id, label, value) => '<div class="copy-item"><label for="' + e(id) + '">' + e(label) +
     '</label><div class="copy-row"><input id="' + e(id) + '" readonly spellcheck="false" value="' + e(value) +
     '"><button type="button" data-copy="' + e(id) + '" aria-label="复制' + e(label) + '">复制</button></div></div>';
-  const qr = (target, label) => '<details><summary>二维码</summary><img loading="lazy" width="160" height="160" alt="二维码" aria-label="' +
-    e(label) + '二维码" src="' + e(origin + '/' + cfg.uuid + '/qr/' + target) + '"></details>';
-  const subscriptionsHtml = subFields.map(([name, value, target], i) =>
-    '<div class="subscription-card">' + copyField('link-' + i, name, value) + qr(target, name) + '</div>'
-  ).join('') + uriFields.map(([name, value], i) =>
-    '<div class="subscription-card">' + copyField('uri-' + i, name, value) + '</div>'
-  ).join('');
-  const nodesHtml = nodeFields.map((f, i) =>
+  const nodesHtml = nodeFields.length ? nodeFields.map((f, i) =>
     '<article class="node-card"><h3>' + e(f.name) + '</h3>' +
-    copyField('nsub-' + i, f.name + ' · 订阅', f.sub) + qr(f.target, f.name) +
     copyField('nuri-' + i, f.name + ' · 节点', f.uri) + '</article>'
-  ).join('');
+  ).join('') : '<p class="helper">该国家暂无可用节点，请联系商家。</p>';
   const html = [
-    '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>节点与订阅</title>',
+    '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>直接节点</title>',
     '<style nonce="' + nonce + '">',
     '*{box-sizing:border-box}',
     ':root{color-scheme:light}',
@@ -2007,7 +1955,7 @@ function renderPage(cfg, usage, origin, displayNodes, statusOverride = null, acc
     '</p></aside><header class="panel-header"><div><p class="eyebrow">CF WORKER · 服务面板</p><h1>',
     e(cfg.country),
     '</h1></div><span class="' + statusClass + '">' + e(status) + '</span></header>',
-    '<section class="summary-card" aria-labelledby="usage-title"><div class="section-heading"><div><p class="eyebrow">账号概览</p><h2 id="usage-title">流量与有效期</h2></div><p class="section-lead">统计已转发的有效载荷；客户端缓存的订阅标题可能稍后更新。</p></div>',
+    '<section class="summary-card" aria-labelledby="usage-title"><div class="section-heading"><div><p class="eyebrow">账号概览</p><h2 id="usage-title">流量与有效期</h2></div><p class="section-lead">统计已转发的有效载荷；流量为整个账号共用额度。</p></div>',
     '<div class="stats-grid"><div class="stat-card stat-card--primary"><span>剩余流量</span><strong>',
     (usage.remaining / GIB).toFixed(2),
     ' GiB</strong></div><div class="stat-card"><span>总流量</span><strong>',
@@ -2021,12 +1969,9 @@ function renderPage(cfg, usage, origin, displayNodes, statusOverride = null, acc
     '" value="',
     Math.min(usage.used, cfg.total),
     '" aria-label="流量使用情况"></progress><p class="helper">额度按实际转发的有效载荷统计。</p></section>',
-    '<section aria-labelledby="subscription-heading"><div class="section-heading"><div><p class="eyebrow">快速复制</p><h2 id="subscription-heading">订阅与节点</h2></div><p class="section-lead">复制订阅导入客户端，或复制单节点链接。请像密码一样保管这些链接。</p></div><div class="copy-grid">',
-    subscriptionsHtml,
-    '</div><p id="notice" role="status" aria-live="polite"></p></section>',
-    '<section aria-labelledby="nodes-heading"><div class="section-heading"><div><p class="eyebrow">节点列表</p><h2 id="nodes-heading">单节点订阅</h2></div><p class="section-lead">每个节点可单独订阅或复制连接 URI。</p></div><div class="node-grid">',
+    '<section aria-labelledby="nodes-heading"><div class="section-heading"><div><p class="eyebrow">节点列表</p><h2 id="nodes-heading">直接节点</h2></div><p class="section-lead">按账号国家生成的直接节点链接，请像密码一样保管。</p></div><div class="node-grid">',
     nodesHtml,
-    '</div></section>',
+    '</div><p id="notice" role="status" aria-live="polite"></p></section>',
     account?.source === 'user'
       ? '<section aria-labelledby="rotate-heading"><div class="section-heading"><div><p class="eyebrow">账号安全</p><h2 id="rotate-heading">轮换 UUID</h2></div><p class="section-lead">怀疑 UUID 泄露时可立即作废旧链接；新的链接仅显示一次。</p></div><p class="helper">下次轮换需间隔 ' + cfg.rotateIntervalDays + ' 天。</p><form class="rotate-form" method="post" action="' +
         e(origin + '/' + cfg.uuid + '/rotate') + '"><button type="submit">轮换我的 UUID</button></form></section>'
@@ -2035,7 +1980,7 @@ function renderPage(cfg, usage, origin, displayNodes, statusOverride = null, acc
     "document.addEventListener('click',async event=>{const button=event.target instanceof Element?event.target.closest('button[data-copy]'):null;if(!button)return;const input=document.getElementById(button.dataset.copy);const notice=document.getElementById('notice');if(!input||!notice)return;try{await navigator.clipboard.writeText(input.value);notice.textContent=button.getAttribute('aria-label')+'成功';}catch{input.focus();input.select();notice.textContent='复制未自动完成，内容已选中，请按 Ctrl+C 复制';}});",
     '</script></body></html>'
   ].join('');
-  return response(html, 200, 'text/html; charset=utf-8', { 'Content-Security-Policy': "default-src 'none'; img-src 'self'; style-src 'nonce-" + nonce + "'; script-src 'nonce-" + nonce + "'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" });
+  return response(html, 200, 'text/html; charset=utf-8', { 'Content-Security-Policy': "default-src 'none'; style-src 'nonce-" + nonce + "'; script-src 'nonce-" + nonce + "'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" });
 }
 
 

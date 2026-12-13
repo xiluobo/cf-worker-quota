@@ -68,11 +68,14 @@ async function request(e, suffix = '', options = {}) {
 async function publicRequest(e, path, options = {}) {
   return worker.fetch(new Request('https://worker.example' + path, options), e, context());
 }
+function directLinks(html) {
+  return [...html.matchAll(/value="(vless:\/\/[^"]+)"/g)].map(m => m[1].replaceAll('&amp;', '&'));
+}
 function formPost(fields) {
   return { method: 'POST', body: new URLSearchParams(fields) };
 }
 
-test('single-node subscriptions n1-n13 carry remaining traffic and expiry in names', async () => {
+test('direct nodes carry remaining/total traffic and expiry; subscription routes are gone', async () => {
   assert.equal(mod.parseSingleNode('n1'), 0);
   assert.equal(mod.parseSingleNode('n13'), 12);
   assert.equal(mod.parseSingleNode('n0'), -1);
@@ -81,21 +84,16 @@ test('single-node subscriptions n1-n13 carry remaining traffic and expiry in nam
   assert.equal(mod.parseSingleNode(''), -1);
   const usage = { used: 0, total: 100 * 1024 ** 3, remaining: 100 * 1024 ** 3, expires: Date.parse('2026-12-31T23:59:59.999Z') };
   assert.equal(mod.displayName({ name: '美国🇺🇸-1' }), '美国🇺🇸-1');
-  assert.equal(mod.displayName({ name: '美国🇺🇸-1' }, usage), '美国🇺🇸-1 | 剩100.00G | 2026-12-31');
+  assert.equal(mod.displayName({ name: '美国🇺🇸-1' }, usage), '美国🇺🇸-1 | 剩100.00G/共100.00G | 2026-12-31');
   const e = env();
-  for (const [suffix, index] of [['/n1', 1], ['/n13', 13]]) {
-    const res = await request(e, suffix);
-    assert.equal(res.status, 200, suffix);
-    const links = Buffer.from(await res.text(), 'base64').toString('utf8').split('\n');
-    assert.equal(links.length, 1, suffix);
-    const name = decodeURIComponent(new URL(links[0]).hash.slice(1));
-    assert.equal(name, '美国🇺🇸-' + index + ' | 剩1.00G | 2099-12-31');
-  }
-  assert.equal((await request(e, '/n0')).status, 404);
-  assert.equal((await request(e, '/n14')).status, 404);
   const html = await (await request(e)).text();
-  assert.ok(html.includes('/n1') && html.includes('/n13'), 'page lists single-node subscriptions');
-  assert.ok(html.includes('单节点订阅'), 'page has single-node section');
+  const links = directLinks(html);
+  assert.equal(links.length, 13, 'owner page lists direct configured nodes only');
+  assert.equal(decodeURIComponent(new URL(links[0]).hash.slice(1)), '美国🇺🇸-1 | 剩1.00G/共1.00G | 2099-12-31');
+  assert.equal(decodeURIComponent(new URL(links[12]).hash.slice(1)), '美国🇺🇸-13 | 剩1.00G/共1.00G | 2099-12-31');
+  assert.ok(html.includes('直接节点'));
+  assert.ok(!/\/(?:ty|pty|cl|pcl|sb|psb|n\d+|qr\/)\b/.test(html), 'page contains no subscription or subscription-QR links');
+  for (const suffix of ['/n0', '/n1', '/n13', '/n14']) assert.equal((await request(e, suffix)).status, 410, suffix);
 });
 
 test('NODES parses a configurable node list with per-country names', async () => {
@@ -122,11 +120,11 @@ test('NODES parses a configurable node list with per-country names', async () =>
   assert.equal(cfg.nodes[0].name, '新加坡🇸🇬-1');
   assert.equal(cfg.nodes[1].name, '台湾🇹🇼-1');
   assert.equal(mod.readConfig(env()).nodes.length, 13, 'NODES unset keeps the 13 defaults');
-  const res = await request(e, '/n2');
-  assert.equal(res.status, 200);
-  const links = Buffer.from(await res.text(), 'base64').toString('utf8').split('\n');
-  assert.equal(decodeURIComponent(new URL(links[0]).hash.slice(1)), '台湾🇹🇼-1 | 剩1.00G | 2099-12-31');
-  assert.equal((await request(e, '/n3')).status, 404);
+  const links = directLinks(await (await request(e)).text());
+  assert.equal(links.length, 2);
+  assert.equal(decodeURIComponent(new URL(links[1]).hash.slice(1)), '台湾🇹🇼-1 | 剩1.00G/共1.00G | 2099-12-31');
+  assert.equal((await request(e, '/n2')).status, 410);
+  assert.equal((await request(e, '/n3')).status, 410);
 });
 
 test('configuration is isolated, validates UUID/date/quota and accepts zero', () => {
@@ -150,35 +148,17 @@ test('endpoints validate ports and IPv6; Unicode encoding round-trips', () => {
   assert.equal(Buffer.from(mod.utf8Base64('美国🇺🇸-1'), 'base64').toString('utf8'), '美国🇺🇸-1');
 });
 
-test('all six subscriptions generate correct node counts and usage metadata', async () => {
+test('all subscription formats return 410; direct page honours TLS_ONLY', async () => {
   const e = env();
-  for (const kind of ['ty', 'pty', 'cl', 'pcl', 'sb', 'psb']) {
+  for (const kind of ['ty', 'pty', 'cl', 'pcl', 'sb', 'psb', 'n1', 'qr/ty', 'qr/cl', 'qr/sb', 'qr/pty', 'qr/pcl', 'qr/psb', 'qr/n1']) {
     const res = await request(e, '/' + kind);
-    assert.equal(res.status, 200, kind);
-    assert.match(res.headers.get('Subscription-Userinfo'), /upload=0; download=0; total=1073741824;/);
-    const title = Buffer.from(res.headers.get('Profile-Title').replace('base64:', ''), 'base64').toString('utf8');
-    assert.equal(title, '美国🇺🇸 | 剩1.00G | 2099-12-31', 'subscription title carries flag, live remaining traffic and date');
-    assert.equal(res.headers.get('Cache-Control'), 'no-store');
-    const text = await res.text();
-    const count = kind.startsWith('p') ? 6 : 13;
-    if (kind.endsWith('ty')) {
-      const links = Buffer.from(text, 'base64').toString('utf8').split('\n');
-      assert.equal(links.length, count);
-      const name = decodeURIComponent(new URL(links[0]).hash.slice(1));
-      assert.equal(name, '美国🇺🇸-' + (kind.startsWith('p') ? 8 : 1) + ' | 剩1.00G | 2099-12-31');
-    } else if (kind.endsWith('cl')) {
-      const cfg = JSON.parse(text); assert.equal(cfg.proxies.length, count); assert.equal(cfg['allow-lan'], false);
-      assert.equal(cfg.dns.enable, true, 'Clash config carries a DNS section');
-      assert.ok(Array.isArray(cfg.dns.nameserver) && cfg.dns.nameserver.length > 0);
-      assert.ok(cfg.proxies.every(p => p.udp === true), 'Clash proxies enable UDP relay (DNS-only on the Worker)');
-    } else {
-      const cfg = JSON.parse(text); assert.equal(cfg.outbounds.filter(o => o.type === 'vless').length, count);
-      assert.equal(cfg.dns.servers[0].type, 'https');
-      assert.equal(cfg.route.default_domain_resolver, 'localdns');
-    }
+    assert.equal(res.status, 410, kind);
+    assert.equal(await res.text(), 'Subscription links disabled', kind);
+    assert.equal(res.headers.get('Cache-Control'), 'no-store', kind);
   }
-  const tls = await request(env({ TLS_ONLY: 'true' }), '/ty');
-  assert.equal(Buffer.from(await tls.text(), 'base64').toString().split('\n').length, 6);
+  assert.equal(directLinks(await (await request(e)).text()).length, 13);
+  assert.equal(directLinks(await (await request(env({ TLS_ONLY: 'true' }))).text()).length, 6, 'TLS_ONLY filters direct nodes');
+  assert.equal((await request(e, '/usage')).status, 200, 'usage remains available');
 });
 
 test('HTML escapes labels and exposes no external scripts; unknown routes do not access D1', async () => {
@@ -212,21 +192,14 @@ test('missing/broken D1 fails closed; expired usage remains inspectable', async 
   assert.equal(res.status, 200); assert.equal((await res.json()).expired, true);
 });
 
-test('QR route serves SVG without D1', async () => {
-  // The owner UUID is in env, so the owner's QR never needs D1 — the status
-  // page links to QR images lazily and they must render even when D1 is down.
-  // (request() already prefixes the UUID, so the suffix is just the route.)
+test('subscription QR route is disabled without D1 or account disclosure', async () => {
   const res = await request(env({ D1: null }), '/qr/ty');
-  assert.equal(res.status, 200);
-  assert.match(res.headers.get('content-type'), /image\/svg\+xml/);
-  assert.match(await res.text(), /<svg/);
-  const bad = await request(env({ D1: null }), '/qr/n99');
-  assert.equal(bad.status, 404);
-  // A non-owner UUID must resolve in D1; without D1 an unknown UUID is 404.
-  // (Build the Request directly: request() uses e.UUID as the path prefix,
-  // so it cannot address a UUID different from the env owner UUID.)
+  assert.equal(res.status, 410);
+  assert.equal(await res.text(), 'Subscription links disabled');
+  assert.equal((await request(env({ D1: null }), '/qr/n99')).status, 410);
+  assert.equal((await request(env({ D1: null }), '/qr/usage')).status, 404);
   const unknown = await worker.fetch(new Request('https://worker.example/' + UUID2 + '/qr/ty'), env({ D1: null }), context());
-  assert.equal(unknown.status, 404);
+  assert.equal(unknown.status, 410, 'disabled route reveals nothing about UUID existence');
 });
 
 test('atomic SQL enforces concurrent quota and preserves old traffic', async () => {
@@ -554,18 +527,18 @@ test('multi-user auth: buyer served, unknown 404, disabled/expired blocked, owne
   const buyerUsage = await (await worker.fetch(new Request('https://worker.example/' + USER1 + '/usage'), e, context())).json();
   assert.equal(buyerUsage.total, 2 * 1024 ** 3);
   assert.equal(buyerUsage.used, 0);
-  const ty = await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty'), e, context());
-  assert.equal(ty.status, 200);
-  const links = Buffer.from(await ty.text(), 'base64').toString('utf8');
-  assert.ok(links.includes(USER1), 'subscription links carry the buyer UUID');
-  assert.ok(!links.includes(UUID), 'buyer subscription never carries the owner UUID');
+  const pageRes = await worker.fetch(new Request('https://worker.example/' + USER1), e, context());
+  assert.equal(pageRes.status, 200);
+  const links = directLinks(await pageRes.text()).join('\n');
+  assert.ok(links.includes(USER1), 'direct nodes carry the buyer UUID');
+  assert.ok(!links.includes(UUID), 'buyer nodes never carry the owner UUID');
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty'), e, context())).status, 410);
   assert.equal((await worker.fetch(new Request('https://worker.example/' + '55555555-5555-4555-8555-555555555555' + '/usage'), e, context())).status, 404);
-  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER2 + '/ty'), e, context())).status, 403);
-  assert.match(await (await worker.fetch(new Request('https://worker.example/' + USER2 + '/ty'), e, context())).text(), /disabled/i);
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER2 + '/ty'), e, context())).status, 410);
   assert.equal((await worker.fetch(new Request('https://worker.example/' + USER2 + '/usage'), e, context())).status, 200, 'disabled usage stays inspectable');
   assert.match(await (await worker.fetch(new Request('https://worker.example/' + USER2), e, context())).text(), /已停用/);
-  assert.equal((await worker.fetch(new Request('https://worker.example/' + UUID2 + '/ty'), e, context())).status, 403);
-  assert.match(await (await worker.fetch(new Request('https://worker.example/' + UUID2 + '/ty'), e, context())).text(), /expired/i);
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + UUID2 + '/ty'), e, context())).status, 410);
+  assert.match(await (await worker.fetch(new Request('https://worker.example/' + UUID2), e, context())).text(), /已到期/);
 });
 
 test('per-user quota isolation: charging one buyer never touches others or the owner', async () => {
@@ -588,28 +561,24 @@ test('per-user quota isolation: charging one buyer never touches others or the o
   assert.equal(buyerUsage.exhausted, true);
 });
 
-test('country filtering: buyer sees only their country nodes', async () => {
+test('country filtering: buyer sees only their country direct nodes', async () => {
   const e = env({ NODES: 'www.visa.com.sg:80#SG,www.visa.com.tw:443#TW,www.visa.com.sg:443#SG' });
-  addUser(e, USER1, { country: 'SG' });
-  const res = await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty'), e, context());
+  addUser(e, USER1, { country: 'SG', totalGb: 2 });
+  const res = await worker.fetch(new Request('https://worker.example/' + USER1), e, context());
   assert.equal(res.status, 200);
-  const links = Buffer.from(await res.text(), 'base64').toString('utf8').split('\n');
+  const page = await res.text();
+  const links = directLinks(page);
   assert.equal(links.length, 2, 'only the two SG nodes');
   for (const link of links) {
     const name = decodeURIComponent(new URL(link).hash.slice(1));
     assert.ok(name.startsWith('新加坡🇸🇬-'), 'SG node: ' + name);
+    assert.match(name, /剩2\.00G\/共2\.00G/, 'node name carries the buyer shared quota');
   }
-  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/n1'), e, context())).status, 200);
-  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/n2'), e, context())).status, 200);
-  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/n3'), e, context())).status, 404, 'no third node for this buyer');
-  const pty = await worker.fetch(new Request('https://worker.example/' + USER1 + '/pty'), e, context());
-  assert.equal(Buffer.from(await pty.text(), 'base64').toString('utf8').split('\n').length, 1, 'TLS-only: only SG-2');
-  const cl = JSON.parse(await (await worker.fetch(new Request('https://worker.example/' + USER1 + '/cl'), e, context())).text());
-  assert.equal(cl.proxies.length, 2);
-  const page = await (await worker.fetch(new Request('https://worker.example/' + USER1), e, context())).text();
-  assert.ok(page.includes('新加坡🇸🇬')); assert.ok(!page.includes('台湾🇹🇼'), 'status page lists only the buyer nodes');
-  const ownerTy = await request(e, '/ty');
-  assert.equal(Buffer.from(await ownerTy.text(), 'base64').toString('utf8').split('\n').length, 3, 'owner still sees all nodes');
+  assert.ok(!page.includes('台湾🇹🇼'), 'status page lists only the buyer nodes');
+  assert.ok(!/\/(?:ty|pty|cl|pcl|sb|psb|n\d+|qr\/)\b/.test(page));
+  for (const suffix of ['/ty', '/pty', '/cl', '/n1', '/n3', '/qr/n1'])
+    assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + suffix), e, context())).status, 410, suffix);
+  assert.equal(directLinks(await (await request(e)).text()).length, 3, 'owner still sees all configured direct nodes');
 });
 
 test('/buy shows built-in Alipay and WeChat codes; PAY_QR_URL adds a backup image', async () => {
@@ -663,7 +632,11 @@ test('order flow: create, pending page, admin approve provisions once, reject', 
   assert.equal(user.status, 'active');
   assert.ok(Math.abs(user.expires_ms - (row.activated_ms + 30 * 86400000)) < 1000, 'expiry is 30 days from approval');
   const active = await (await publicRequest(e, '/order/' + orderId)).text();
-  assert.ok(active.includes('已开通') && active.includes('/' + row.uuid + '/ty') && active.includes('/' + row.uuid + '/qr/ty'));
+  assert.ok(active.includes('已开通') && active.includes('vless://' + row.uuid + '@'));
+  assert.ok(!/\/(?:ty|pty|cl|pcl|sb|psb|n\d+|qr\/)\b/.test(active), 'order page has no subscription links');
+  assert.equal(directLinks(active).length, 1, 'order page lists only the purchased country node');
+  assert.ok(active.includes('剩200.00G/共200.00G'));
+  assert.ok(!active.includes('台湾🇹🇼-1'));
   assert.ok(active.includes('新加坡🇸🇬-1'));
   const again = await request(e, '/admin/orders', formPost({ action: 'approve', id: orderId }));
   assert.equal(again.status, 303);
@@ -775,17 +748,17 @@ test('concurrent-connection limit: buyer capped at MAX_CONNECTIONS, owner exempt
 test('admin rotates a buyer UUID: old void, new issued, audit logged', async () => {
   const e = env();
   addUser(e, USER1, { totalGb: 1 });
-  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty'), e, context())).status, 200);
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/usage'), e, context())).status, 200);
   const res = await request(e, '/admin/users', formPost({ action: 'rotate', prefix: USER1.slice(0, 12) }));
   assert.equal(res.status, 200);
   const html = await res.text();
-  assert.ok(html.includes('UUID 已轮换'));
+  assert.ok(html.includes('UUID 已轮换') && html.includes('新节点页') && !html.includes('/ty'));
   const m = html.match(/value="([0-9a-f-]{36})"/);
   assert.ok(m, 'new UUID shown');
   const next = m[1];
   assert.notEqual(next, USER1);
-  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty'), e, context())).status, 404, 'old UUID void');
-  assert.equal((await worker.fetch(new Request('https://worker.example/' + next + '/ty'), e, context())).status, 200, 'new UUID works');
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/usage'), e, context())).status, 404, 'old UUID void');
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + next + '/usage'), e, context())).status, 200, 'new UUID works');
   assert.equal(e.D1.userCount(), 1, 'still one user row');
   const log = e.D1.sqlite.prepare("SELECT * FROM audit_log WHERE kind='rotate'").all();
   assert.equal(log.length, 1);
@@ -843,13 +816,9 @@ test('admin second password: UUID alone is not enough when ADMIN is set', async 
   assert.equal(denied.status, 403);
 });
 
-test('subscription-fetch rate limit: per-UUID cap returns 429, status page unaffected', async () => {
+test('disabled subscription routes do not affect status page or usage', async () => {
   const e = env({ SUB_FETCH_LIMIT: '3', SUB_FETCH_WINDOW_MS: '86400000' });
-  for (let i = 0; i < 3; i++) assert.equal((await request(e, '/ty')).status, 200);
-  const over = await request(e, '/ty');
-  assert.equal(over.status, 429);
-  assert.match(await over.text(), /Too many requests/);
-  // The status page and /usage are not subscription fetches.
+  for (let i = 0; i < 5; i++) assert.equal((await request(e, '/ty')).status, 410);
   assert.equal((await request(e)).status, 200);
   assert.equal((await request(e, '/usage')).status, 200);
 });
@@ -907,7 +876,7 @@ test('IP/region binding: first country recorded, a country change is flagged', a
   const e = env();
   addUser(e, USER1, { totalGb: 1 });
   // First sighting from CN.
-  const first = await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty', { headers: { 'CF-Connecting-IP': '1.2.3.4', 'CF-IPCountry': 'CN' } }), e, context());
+  const first = await worker.fetch(new Request('https://worker.example/' + USER1, { headers: { 'CF-Connecting-IP': '1.2.3.4', 'CF-IPCountry': 'CN' } }), e, context());
   assert.equal(first.status, 200);
   let meta = e.D1.sqlite.prepare('SELECT * FROM user_meta WHERE uuid=?').get(USER1);
   assert.equal(meta.first_ip, '1.2.3.4');
@@ -916,14 +885,14 @@ test('IP/region binding: first country recorded, a country change is flagged', a
   let list = await (await request(e, '/admin/users')).text();
   assert.ok(!list.includes('IP/地区变化'), 'same country is not flagged');
   // Same country, different IP: last moves, still not flagged.
-  await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty', { headers: { 'CF-Connecting-IP': '5.6.7.8', 'CF-IPCountry': 'CN' } }), e, context());
+  await worker.fetch(new Request('https://worker.example/' + USER1, { headers: { 'CF-Connecting-IP': '5.6.7.8', 'CF-IPCountry': 'CN' } }), e, context());
   meta = e.D1.sqlite.prepare('SELECT * FROM user_meta WHERE uuid=?').get(USER1);
   assert.equal(meta.first_ip, '1.2.3.4', 'first IP never moves');
   assert.equal(meta.last_ip, '5.6.7.8');
   list = await (await request(e, '/admin/users')).text();
   assert.ok(!list.includes('IP/地区变化'));
   // Country change: flagged.
-  await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty', { headers: { 'CF-Connecting-IP': '9.9.9.9', 'CF-IPCountry': 'US' } }), e, context());
+  await worker.fetch(new Request('https://worker.example/' + USER1, { headers: { 'CF-Connecting-IP': '9.9.9.9', 'CF-IPCountry': 'US' } }), e, context());
   list = await (await request(e, '/admin/users')).text();
   assert.ok(list.includes('IP/地区变化'), 'country change is flagged');
   assert.ok(list.includes('CN→US'));
@@ -965,8 +934,9 @@ test('buyer self-service rotation: works once, then limited; owner cannot', asyn
   assert.ok(m, 'new UUID shown');
   const next = m[1];
   assert.notEqual(next, USER1);
-  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty'), e, context())).status, 404, 'old UUID void');
-  assert.equal((await worker.fetch(new Request('https://worker.example/' + next + '/ty'), e, context())).status, 200, 'new UUID works');
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/usage'), e, context())).status, 404, 'old UUID void');
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + next + '/usage'), e, context())).status, 200, 'new UUID works');
+  assert.ok(html.includes('新节点页') && !html.includes('/ty') && !html.includes('/qr/'), 'rotation page has no dead subscription links');
   // A second rotation within 30 days is refused.
   const again = await worker.fetch(new Request('https://worker.example/' + next + '/rotate', formPost({})), e, context());
   assert.equal(again.status, 429);
@@ -982,15 +952,16 @@ test('buyer self-service rotation: works once, then limited; owner cannot', asyn
 test('admin disable/enable: a disabled buyer is blocked, re-enable restores them', async () => {
   const e = env();
   addUser(e, USER1, { totalGb: 1 });
-  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty'), e, context())).status, 200);
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1), e, context())).status, 200);
   const off = await request(e, '/admin/users', formPost({ action: 'disable', prefix: USER1.slice(0, 12) }));
   assert.equal(off.status, 303);
   assert.equal(e.D1.sqlite.prepare('SELECT status FROM users WHERE uuid=?').get(USER1).status, 'disabled');
-  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty'), e, context())).status, 403);
+  assert.match(await (await worker.fetch(new Request('https://worker.example/' + USER1), e, context())).text(), /已停用/);
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty'), e, context())).status, 410);
   const on = await request(e, '/admin/users', formPost({ action: 'enable', prefix: USER1.slice(0, 12) }));
   assert.equal(on.status, 303);
   assert.equal(e.D1.sqlite.prepare('SELECT status FROM users WHERE uuid=?').get(USER1).status, 'active');
-  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty'), e, context())).status, 200);
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1), e, context())).status, 200);
   const kinds = e.D1.sqlite.prepare('SELECT kind FROM audit_log ORDER BY id').all().map(r => r.kind);
   assert.ok(kinds.includes('disable') && kinds.includes('enable'));
 });
@@ -1024,32 +995,22 @@ test('world country table: all 249 ISO codes, extensions, aliases and mixed form
     assert.equal(mod.resolveCountry(mixed).code, 'US', mixed);
 });
 
-test('249 nodes across NODES chunks: subscriptions, n249, QR, /buy and buyer filtering', async () => {
+test('249 nodes across NODES chunks: direct page, disabled subscriptions, /buy and buyer filtering', async () => {
   const codes = Object.keys(mod.COUNTRY_MAP);
   const entries = codes.map((c, i) => `n${i + 1}.example.com:443#${c}`);
-  // Split as a real deployment must: one Cloudflare variable is capped at 5 KB.
   const e = env({ NODES: entries.slice(0, 100).join(','), NODES_2: entries.slice(100, 200).join('\n'), NODES_3: entries.slice(200).join(';') });
   const cfg = mod.readConfig(e);
   assert.equal(cfg.nodes.length, 249);
   assert.equal(mod.nodeCountries(cfg.nodes).length, 249);
   assert.equal(cfg.nodes[248].country, 'ZW');
-  const ty = await request(e, '/ty');
-  assert.equal(ty.status, 200);
-  assert.equal(Buffer.from(await ty.text(), 'base64').toString('utf8').split('\n').length, 249);
-  const clash = JSON.parse(await (await request(e, '/cl')).text());
-  assert.equal(clash.proxies.length, 249);
-  const singbox = JSON.parse(await (await request(e, '/sb')).text());
-  assert.equal(singbox.outbounds.filter(o => o.type === 'vless').length, 249);
-  assert.equal((await request(e, '/n249')).status, 200);
-  assert.equal((await request(e, '/n250')).status, 404);
-  assert.equal((await request(e, '/qr/n249')).status, 200);
+  assert.equal(directLinks(await (await request(e)).text()).length, 249);
+  for (const suffix of ['/ty', '/cl', '/sb', '/n249', '/n250', '/qr/n249'])
+    assert.equal((await request(e, suffix)).status, 410, suffix);
   const buy = await (await publicRequest(e, '/buy')).text();
   assert.equal((buy.match(/<option /g) || []).length, 249);
-  // A buyer still sees only their purchased country.
   addUser(e, USER1, { country: 'ZW' });
-  const buyer = await worker.fetch(new Request('https://worker.example/' + USER1 + '/ty'), e, context());
-  assert.equal(Buffer.from(await buyer.text(), 'base64').toString('utf8').split('\n').length, 1);
-  // Sellable countries come only from actual NODES, not the world table.
+  const buyer = await worker.fetch(new Request('https://worker.example/' + USER1), e, context());
+  assert.equal(directLinks(await buyer.text()).length, 1, 'buyer still sees only their purchased country');
   const small = env({ NODES: 'a.example.com:443#JP,b.example.com:443#JP' });
   const smallBuy = await (await publicRequest(small, '/buy')).text();
   assert.equal((smallBuy.match(/<option /g) || []).length, 1);
