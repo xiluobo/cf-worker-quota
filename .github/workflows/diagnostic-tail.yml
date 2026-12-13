@@ -21,7 +21,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          timeout --signal=INT --kill-after=5s 90s npx --yes wrangler@4.173.1 tail cf-zjjd --version-id ccbc71f3-4b43-47dc-8433-a50340f2db86 --format json --status error --sampling-rate 100 2>wrangler-stderr.log | node -e '
+          timeout --signal=INT --kill-after=5s 90s npx --yes wrangler@4.173.1 tail cf-zjjd --version-id ccbc71f3-4b43-47dc-8433-a50340f2db86 --format json --status error --sampling-rate 1 2>wrangler-stderr.log | node -e '
             const readline = require("node:readline");
             const rl = readline.createInterface({ input: process.stdin });
             const scrub = value => String(value ?? "")
