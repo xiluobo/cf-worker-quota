@@ -39,6 +39,7 @@ test('deployment preserves database IDs and never writes credentials into config
   const settings = { bindings: [
     {type:'d1',name:'D1',id:'original-database'},
     {type:'d1',name:'OTHER_DB',id:'other-database'},
+    {type:'assets',name:'ASSETS'},
     {type:'secret_text',name:'UUID'},
     {type:'plain_text',name:'COUNTRY',text:'US'}
   ]};

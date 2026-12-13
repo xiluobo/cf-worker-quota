@@ -34,7 +34,9 @@ export function buildNodeVars() {
 
 export function buildConfig(settings, account) {
   const bindings = settings.bindings || [];
-  const unsupported = bindings.filter(b => !['d1', 'plain_text', 'secret_text'].includes(b.type));
+  const unsupported = bindings.filter(b =>
+    !['d1', 'plain_text', 'secret_text'].includes(b.type) && !(b.type === 'assets' && b.name === 'ASSETS')
+  );
   if (unsupported.length) {
     const details = unsupported.map(b => `${b.type}:${b.name}`).join(', ');
     throw new Error(`Existing Worker has additional bindings (${details}); reconcile its configuration before deploying.`);
