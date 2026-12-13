@@ -1,0 +1,52 @@
+name: Temporary cf-zjjd runtime tail
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tail:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Capture error outcomes for 90 seconds (redacted fields only)
+        shell: bash
+        run: |
+          set +e
+          timeout --signal=INT --kill-after=5s 90s npx --yes wrangler@4.173.1 tail cf-zjjd --version-id ccbc71f3-4b43-47dc-8433-a50340f2db86 --format json --status error --sampling-rate 100 2>wrangler-stderr.log | node -e '
+            const readline = require("node:readline");
+            const rl = readline.createInterface({ input: process.stdin });
+            const scrub = value => String(value ?? "")
+              .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/ig, "[UUID]")
+              .replace(/Bearer\s+\S+/ig, "Bearer [REDACTED]")
+              .replace(/([?&](?:token|uuid|key|secret|auth|code)=)[^&\s]+/ig, "$1[REDACTED]");
+            rl.on("line", line => {
+              try {
+                const e = JSON.parse(line);
+                const item = {
+                  outcome: e.outcome,
+                  scriptName: e.scriptName,
+                  eventTimestamp: e.eventTimestamp,
+                  exceptions: (e.exceptions || []).map(x => ({
+                    name: scrub(x.name), message: scrub(x.message), stack: scrub(x.stack)
+                  }))
+                };
+                process.stdout.write(JSON.stringify(item) + "\n");
+              } catch (_) {}
+            });
+          '
+          pipeline_status=("${PIPESTATUS[@]}")
+          tail_status="${pipeline_status[0]}"
+          if [[ -s wrangler-stderr.log ]]; then
+            sed -E 's/[0-9a-fA-F]{8}-[0-9a-fA-F-]{27}/[UUID]/g; s/(Bearer )[A-Za-z0-9._-]+/\1[REDACTED]/g' wrangler-stderr.log | head -30
+          fi
+          if [[ "$tail_status" == "124" || "$tail_status" == "130" || "$tail_status" == "0" ]]; then exit 0; fi
+          exit "$tail_status"
