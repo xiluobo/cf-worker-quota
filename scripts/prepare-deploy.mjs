@@ -35,7 +35,10 @@ export function buildNodeVars() {
 export function buildConfig(settings, account) {
   const bindings = settings.bindings || [];
   const unsupported = bindings.filter(b => !['d1', 'plain_text', 'secret_text'].includes(b.type));
-  if (unsupported.length) throw new Error('Existing Worker has additional bindings; reconcile its configuration before deploying.');
+  if (unsupported.length) {
+    const details = unsupported.map(b => `${b.type}:${b.name}`).join(', ');
+    throw new Error(`Existing Worker has additional bindings (${details}); reconcile its configuration before deploying.`);
+  }
   const databases = bindings.filter(b => b.type === 'd1');
   const db = databases.find(b => b.name === 'D1');
   if (!db?.id) throw new Error('Bind the original database as D1 before deployment.');
