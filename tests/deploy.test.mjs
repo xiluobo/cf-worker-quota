@@ -12,7 +12,7 @@ test('deployment entry is the tested quota worker', () => {
 
 test('deploy workflow only runs on code paths, never on docs-only changes', async () => {
   const yml = await readFile(new URL('../.github/workflows/deploy.yml', import.meta.url), 'utf8');
-  for (const path of ['worker.js', 'tests/**', 'schema.sql', 'package.json', 'package-lock.json', 'tsconfig.json', 'scripts/**', '.github/workflows/**']) {
+  for (const path of ['worker.js', 'static/**', 'tests/**', 'schema.sql', 'package.json', 'package-lock.json', 'tsconfig.json', 'scripts/**', '.github/workflows/**']) {
     assert.ok(yml.includes(`- '${path}'`), `workflow triggers on ${path}`);
   }
   // Only the paths: block matters; the comment above it names the docs paths
@@ -28,6 +28,7 @@ test('bootstrap config uses the provided D1 database without existing settings',
   assert.equal(config.name, 'cf-zjjd');
   assert.equal(config.main, '../worker.js');
   assert.deepEqual(config.d1_databases, [{ binding: 'D1', database_id: '11111111-1111-1111-1111-111111111111' }]);
+  assert.deepEqual(config.assets, { directory: '../static', binding: 'ASSETS', run_worker_first: true });
   assert.equal(config.vars.NODES.split(',').length, 75);
   assert.equal(config.vars.proxyip, '47.75.125.163:443');
   assert.equal(config.vars.proxyip_backup, '47.57.181.17:443');
@@ -44,6 +45,7 @@ test('deployment preserves database IDs and never writes credentials into config
   const config = buildConfig(settings, 'account');
   assert.equal(config.keep_vars,true);
   assert.equal(config.observability.enabled, true);
+  assert.deepEqual(config.assets, { directory: '../static', binding: 'ASSETS', run_worker_first: true });
   assert.equal(buildBootstrapConfig('account', '11111111-1111-1111-1111-111111111111').observability.enabled, true);
   assert.deepEqual(config.d1_databases.map(b=>b.database_id),['original-database','other-database']);
   assert.deepEqual(config.vars, buildNodeVars());

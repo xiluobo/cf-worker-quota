@@ -46,6 +46,7 @@ export function buildConfig(settings, account) {
     name: WORKER_NAME, main: DEPLOY_ENTRY, account_id: account,
     compatibility_date: '2026-09-30', keep_vars: true, observability: { enabled: true },
     vars: buildNodeVars(),
+    assets: { directory: '../static', binding: 'ASSETS', run_worker_first: true },
     routes: DEPLOY_ROUTES,
     ...(settings.compatibility_flags?.length ? { compatibility_flags: settings.compatibility_flags } : {}),
     d1_databases: databases.map(b => ({ binding: b.name, database_id: b.id }))
@@ -68,6 +69,7 @@ export function buildBootstrapConfig(account, databaseId) {
     name: WORKER_NAME, main: DEPLOY_ENTRY, account_id: account,
     compatibility_date: '2026-09-30', keep_vars: true, observability: { enabled: true },
     vars: buildNodeVars(),
+    assets: { directory: '../static', binding: 'ASSETS', run_worker_first: true },
     d1_databases: [{ binding: 'D1', database_id: databaseId }]
   };
 }

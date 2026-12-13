@@ -36,7 +36,19 @@ class D1 {
   userUsed(uuid) { return this.sqlite.prepare('SELECT used_bytes FROM users WHERE uuid=?').get(uuid)?.used_bytes || 0; }
   userCount() { return this.sqlite.prepare('SELECT COUNT(*) AS n FROM users').get().n; }
 }
-function env(extra = {}) { return { UUID, TOTAL_TRAFFIC: '1', EXPIRE_DATE: '2099-12-31', D1: new D1(), ...extra }; }
+function env(extra = {}) {
+  return {
+    UUID, TOTAL_TRAFFIC: '1', EXPIRE_DATE: '2099-12-31', D1: new D1(),
+    ASSETS: { fetch: async request => {
+      const pathname = new URL(request.url).pathname;
+      try {
+        const bytes = await readFile(new URL('../static' + pathname, import.meta.url));
+        return new Response(bytes, { headers: { 'Content-Type': 'image/jpeg' } });
+      } catch { return new Response('Not found', { status: 404 }); }
+    } },
+    ...extra
+  };
+}
 function context() { return { promises: [], waitUntil(p) { this.promises.push(p); } }; }
 // A buyer row in the users table. totalGb / days are relative to now.
 function addUser(e, uuid, { totalGb = 1, days = 30, country = '', status = 'active' } = {}) {
@@ -604,6 +616,15 @@ test('/buy shows built-in Alipay and WeChat codes; PAY_QR_URL adds a backup imag
   const e = env({ NODES: 'www.visa.com.sg:80#SG,www.visa.com.tw:443#TW' });
   const html = await (await publicRequest(e, '/buy')).text();
   assert.equal((await publicRequest(e, '/buy')).status, 200);
+  for (const image of ['alipay.jpg', 'wechat.jpg']) {
+    const qr = await publicRequest(e, '/payment-qr/' + image);
+    assert.equal(qr.status, 200);
+    assert.equal(qr.headers.get('content-type'), 'image/jpeg');
+    const bytes = Buffer.from(await qr.arrayBuffer());
+    assert.ok(bytes.length > 1000);
+    assert.equal(bytes[0], 0xff); assert.equal(bytes[1], 0xd8, image + ' remains a JPEG');
+    assert.equal(Number(qr.headers.get('content-length')), bytes.length);
+  }
   for (const text of ['日卡', '周卡', '轻量', '标准', '大流量', '季卡', '年卡', '10G', '50G', '100G', '200G', '500G', '300G', '1000G', '¥3', '¥6', '¥9', '¥16', '¥29', '¥26', '¥89', '新加坡🇸🇬', '台湾🇹🇼']) assert.ok(html.includes(text), 'buy page shows: ' + text);
   const step2 = await (await publicRequest(e, '/buy?plan=2&country=SG')).text();
   assert.ok(step2.includes('支付宝') && step2.includes('微信支付'), 'step 2 shows both payment methods');
