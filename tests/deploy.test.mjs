@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { buildConfig, buildBootstrapConfig, buildNodeVars, DEPLOY_ENTRY } from '../scripts/prepare-deploy.mjs';
+import { buildConfig, buildBootstrapConfig, buildNodeVars, DEPLOY_ENTRY, DEPLOY_ROUTES } from '../scripts/prepare-deploy.mjs';
 
 test('deployment entry is the tested quota worker', () => {
   assert.equal(DEPLOY_ENTRY, '../worker.js');
@@ -49,4 +49,20 @@ test('deployment preserves database IDs and never writes credentials into config
   assert.throws(()=>buildConfig({bindings:[]},'account'),/D1/);
   assert.throws(()=>buildConfig({bindings:[settings.bindings[0]]},'account'),/UUID/);
   assert.throws(()=>buildConfig({bindings:[...settings.bindings,{type:'kv_namespace',name:'KV'}]},'account'),/additional/);
+});
+
+test('regular deploy config always carries the production route', () => {
+  // aa.xiluobo.eu.org is a proxied placeholder (100::) record: without this
+  // route in the generated config, a deploy drops routing and the site
+  // returns Cloudflare 522.
+  const settings = { bindings: [
+    {type:'d1',name:'D1',id:'original-database'},
+    {type:'secret_text',name:'UUID'}
+  ]};
+  const config = buildConfig(settings, 'account');
+  assert.deepEqual(config.routes, [{ pattern: 'aa.xiluobo.eu.org/*', zone_name: 'xiluobo.eu.org' }]);
+  assert.deepEqual(config.routes, DEPLOY_ROUTES);
+  // First-deploy bootstrap may run before the zone/DNS exist, so it stays
+  // route-free; the next regular deploy adds the route.
+  assert.ok(!('routes' in buildBootstrapConfig('account', '11111111-1111-1111-1111-111111111111')));
 });

@@ -7,6 +7,12 @@ import { fileURLToPath } from 'node:url';
 
 export const WORKER_NAME = 'q-vless';
 export const DEPLOY_ENTRY = '../worker.js';
+// Production hostname routing. aa.xiluobo.eu.org has a proxied placeholder
+// AAAA record (100::), so it only reaches this Worker through an explicit
+// route. The route must be in every generated deploy config: deploying
+// without it dropped the manually created route and the site returned
+// Cloudflare 522 (connection timed out to the placeholder origin).
+export const DEPLOY_ROUTES = [{ pattern: 'aa.xiluobo.eu.org/*', zone_name: 'xiluobo.eu.org' }];
 
 // Keep production's preferred nodes and fallback egress reproducible from the
 // tracked source files. Cloudflare caps a single Worker variable at 5 KB.
@@ -40,6 +46,7 @@ export function buildConfig(settings, account) {
     name: WORKER_NAME, main: DEPLOY_ENTRY, account_id: account,
     compatibility_date: '2026-09-30', keep_vars: true, observability: { enabled: true },
     vars: buildNodeVars(),
+    routes: DEPLOY_ROUTES,
     ...(settings.compatibility_flags?.length ? { compatibility_flags: settings.compatibility_flags } : {}),
     d1_databases: databases.map(b => ({ binding: b.name, database_id: b.id }))
   };
@@ -49,6 +56,10 @@ export function buildConfig(settings, account) {
 // settings to read. If D1_DATABASE_ID is provided, generate a config from it
 // instead of failing. The UUID variable must then be set in the dashboard
 // (or via wrangler secret) before the Worker can serve traffic.
+// Bootstrap deliberately omits DEPLOY_ROUTES: on a first deploy the zone or
+// the proxied placeholder DNS record may not exist yet, and a route would
+// make wrangler fail. Once the Worker exists, buildConfig always carries
+// the route, so the next regular deploy restores/keeps production routing.
 export function buildBootstrapConfig(account, databaseId) {
   if (!/^[a-f0-9-]{32,36}$/i.test(databaseId || '')) {
     throw new Error('D1_DATABASE_ID is not a valid D1 database ID.');
