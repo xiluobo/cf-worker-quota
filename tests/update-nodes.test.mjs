@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { buildBindings, MAX_NODES_SHARDS, NODES_SHARD_MAX_BYTES, parseNodes,
-  parseProxyIps, shardNodes, updateNodes } from '../scripts/update-nodes.mjs';
+  parseProxyIps, shardNodes, updateNodes, WORKER_NAME } from '../scripts/update-nodes.mjs';
 
 const utf8Bytes = value => new TextEncoder().encode(value).length;
 const manyNodes = count => Array.from({ length: count },
@@ -52,6 +52,10 @@ function settingsApi(initial, afterPatch = bindings => bindings) {
   };
   return state;
 }
+
+test('node updates target the renamed production Worker', () => {
+  assert.equal(WORKER_NAME, 'cf-zjjd');
+});
 
 test('repository library is valid', async () => {
   const nodes = parseNodes(await readFile(new URL('../nodes/cloudflare.txt', import.meta.url), 'utf8'));

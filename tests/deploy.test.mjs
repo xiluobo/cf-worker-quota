@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { buildConfig, buildBootstrapConfig, buildNodeVars, DEPLOY_ENTRY, DEPLOY_ROUTES } from '../scripts/prepare-deploy.mjs';
+import { buildConfig, buildBootstrapConfig, buildNodeVars, DEPLOY_ENTRY, DEPLOY_ROUTES, WORKER_NAME } from '../scripts/prepare-deploy.mjs';
 
 test('deployment entry is the tested quota worker', () => {
   assert.equal(DEPLOY_ENTRY, '../worker.js');
+  // The production Worker was renamed; deploying under the old name would
+  // create a second Worker and could steal the production route.
+  assert.equal(WORKER_NAME, 'cf-zjjd');
 });
 
 test('deploy workflow only runs on code paths, never on docs-only changes', async () => {
@@ -22,6 +25,7 @@ test('deploy workflow only runs on code paths, never on docs-only changes', asyn
 
 test('bootstrap config uses the provided D1 database without existing settings', () => {
   const config = buildBootstrapConfig('account', '11111111-1111-1111-1111-111111111111');
+  assert.equal(config.name, 'cf-zjjd');
   assert.equal(config.main, '../worker.js');
   assert.deepEqual(config.d1_databases, [{ binding: 'D1', database_id: '11111111-1111-1111-1111-111111111111' }]);
   assert.equal(config.vars.NODES.split(',').length, 75);
@@ -60,6 +64,7 @@ test('regular deploy config always carries the production route', () => {
     {type:'secret_text',name:'UUID'}
   ]};
   const config = buildConfig(settings, 'account');
+  assert.equal(config.name, 'cf-zjjd');
   assert.deepEqual(config.routes, [{ pattern: 'aa.xiluobo.eu.org/*', zone_name: 'xiluobo.eu.org' }]);
   assert.deepEqual(config.routes, DEPLOY_ROUTES);
   // First-deploy bootstrap may run before the zone/DNS exist, so it stays

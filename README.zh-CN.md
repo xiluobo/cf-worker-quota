@@ -14,7 +14,7 @@
 
 ## 首次部署
 
-如果 `cf-worker-quota` 这个 Worker 还不存在（例如新账号或刚删掉重建），部署脚本读不到现有设置时会直接报错并告诉你缺什么。两种办法：
+如果 `cf-zjjd` 这个 Worker 还不存在（例如新账号或刚删掉重建），部署脚本读不到现有设置时会直接报错并告诉你缺什么。两种办法：
 
 1. 先在控制台手动建好 Worker：绑定一个 D1 数据库（绑定名 `D1`）、设置 `UUID` 变量，再跑工作流，脚本会沿用已有绑定。
 2. 或者在仓库 Actions variables 里加一个 `D1_DATABASE_ID`（填 D1 数据库的 ID），工作流会用它生成首 deploy 配置；首 deploy 成功后，务必在 Worker 控制台补上 `UUID` 变量，否则无法提供服务。
@@ -114,7 +114,7 @@ Clash 配置使用 JSON 表达（JSON 也是合法 YAML），保留自动选择�
   - `D1 binding required ...` → 绑定名为 `D1` 的 D1 数据库；
   - `A D1 table is missing; run schema.sql ...` → 在该数据库控制台执行 `schema.sql`；
   - `Invalid EXPIRE_DATE` / `Invalid TOTAL_TRAFFIC` 等 → 修正对应变量。
-- 未预期的错误会以 JSON（含 stack，不含 UUID）写入 Workers Logs；部署脚本已开启 `observability`。也可用 `npx wrangler tail cf-worker-quota` 实时查看。
+- 未预期的错误会以 JSON（含 stack，不含 UUID）写入 Workers Logs；部署脚本已开启 `observability`。也可用 `npx wrangler tail cf-zjjd` 实时查看。
 - 如果仍看到 1101：说明访问的不是本仓库最新部署（例如控制台手动粘贴的旧代码、另一个账号下的同名 Worker，或自定义域名路由指向了别的 Worker）。工作流在 `CLOUDFLARE_ACCOUNT_ID` 缺失或不是 32 位账号 ID 时会直接失败，不再回退到写死的账号，避免把新代码部署到别的账号、而你访问的 Worker 仍是旧代码。
 - 兼容性日期 ≥ 2026-03-17 时，Workers 默认把 WebSocket 二进制帧作为 `Blob` 交付；本 Worker 已在 `accept()` 前设置 `binaryType = 'arraybuffer'` 并兼容 `Blob`，否则代理连接会被立即以 1003 关闭。
 

@@ -5,7 +5,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-export const WORKER_NAME = 'q-vless';
+export const WORKER_NAME = 'cf-zjjd';
 export const DEPLOY_ENTRY = '../worker.js';
 // Production hostname routing. aa.xiluobo.eu.org has a proxied placeholder
 // AAAA record (100::), so it only reaches this Worker through an explicit

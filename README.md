@@ -28,7 +28,7 @@ A Cloudflare Worker VLESS-over-WebSocket proxy with **strict D1-based traffic qu
 
 ### First deploy
 
-If the `cf-worker-quota` Worker does not exist yet, the deploy script cannot read existing settings and fails with a message saying what is missing. Either:
+If the `cf-zjjd` Worker does not exist yet, the deploy script cannot read existing settings and fails with a message saying what is missing. Either:
 
 1. Create the Worker manually in the console first — bind a D1 database (binding name `D1`) and set the `UUID` variable — then run the workflow, which reuses the existing bindings; or
 2. Add an Actions variable `D1_DATABASE_ID` (the D1 database ID) and the workflow generates a first-deploy config from it. After the first deploy, add the `UUID` variable in the Worker console or the Worker cannot serve traffic.
