@@ -621,7 +621,7 @@ test('order flow: create, pending page, admin approve provisions once, reject', 
   const created = await publicRequest(e, '/buy/order', formPost({ plan: '3', country: 'SG', buyer_txn: 'WX123456' }));
   assert.equal(created.status, 303);
   const location = created.headers.get('Location');
-  assert.match(location, /^\/order\/ORD-[0-9A-F]{10}$/);
+  assert.match(location, /^\/order\/ORD-[0-9A-F]{32}$/, 'new order ids carry 128 bits of entropy');
   const orderId = location.slice('/order/'.length);
   const pending = await (await publicRequest(e, '/order/' + orderId)).text();
   assert.ok(pending.includes('等待商家确认收款'));
@@ -705,12 +705,14 @@ test('day and year plans: orders carry the right traffic, days and price', async
 
 test('security settings default gracefully and validate', () => {
   const cfg = mod.readConfig(env());
-  assert.equal(cfg.maxConnections, 3);
+  assert.equal(cfg.maxConnections, 64, 'one WebSocket per TCP flow needs a default well above a device count');
   assert.equal(cfg.adminPassword, '');
   assert.equal(cfg.turnstileSiteKey, '');
   assert.equal(cfg.turnstileSecretKey, '');
   assert.equal(cfg.orderLimit, 5);
   assert.equal(cfg.orderWindowMs, 3600000);
+  assert.equal(cfg.orderPageLimit, 60);
+  assert.equal(cfg.orderPageWindowMs, 3600000);
   assert.equal(cfg.subFetchLimit, 48);
   assert.equal(cfg.subFetchWindowMs, 86400000);
   assert.equal(cfg.rotateIntervalDays, 30);
@@ -725,7 +727,7 @@ test('security settings default gracefully and validate', () => {
   assert.equal(custom.adminPassword, 'pw');
   assert.equal(custom.turnstileSiteKey, 'sk');
   assert.equal(custom.turnstileSecretKey, 'sec');
-  for (const bad of [{ MAX_CONNECTIONS: '0' }, { MAX_CONNECTIONS: 'abc' }, { ORDER_LIMIT: '0' }, { SPIKE_THRESHOLD: '0' }, { SPIKE_THRESHOLD: '200' }])
+  for (const bad of [{ MAX_CONNECTIONS: '0' }, { MAX_CONNECTIONS: '513' }, { MAX_CONNECTIONS: 'abc' }, { ORDER_LIMIT: '0' }, { ORDER_PAGE_LIMIT: '0' }, { SPIKE_THRESHOLD: '0' }, { SPIKE_THRESHOLD: '200' }])
     assert.throws(() => mod.readConfig(env(bad)), JSON.stringify(bad));
 });
 
@@ -810,6 +812,7 @@ test('admin second password: UUID alone is not enough when ADMIN is set', async 
   assert.match(adminHtml, /aria-current="page"/);
   assert.match(adminHtml, /class="metric-grid"/);
   assert.match(adminHtml, /用户总数/);
+  assert.ok(!adminHtml.includes('尚未设置 ADMIN'), 'no warning once ADMIN is set');
   // A POST action with the password form field also works (no cookie).
   const disabled = await request(e, '/admin/users', formPost({ action: 'disable', prefix: USER1.slice(0, 12), password: 's3cret' }));
   assert.equal(disabled.status, 303);
@@ -1030,4 +1033,46 @@ test('249 nodes across NODES chunks: subscriptions, n249, QR, /buy and buyer fil
   const smallBuy = await (await publicRequest(small, '/buy')).text();
   assert.equal((smallBuy.match(/<option /g) || []).length, 1);
   assert.ok(smallBuy.includes('value="JP"') && !smallBuy.includes('value="ZW"'));
+});
+
+test('order page: legacy short ids still work, lookups are rate-limited per IP', async () => {
+  const e = env({ NODES: 'www.visa.com.sg:80#SG', ORDER_PAGE_LIMIT: '3', ORDER_PAGE_WINDOW_MS: '3600000' });
+  e.D1.sqlite.prepare(`INSERT INTO orders(id,plan_label,traffic_gb,days,price_cny,amount_cny,country,status,buyer_txn,created_ms,activated_ms,uuid)
+    VALUES(?,?,?,?,?,?,?,?,?,?,NULL,NULL)`).run('ORD-0123456789', '日卡', 10, 1, 3, 3, 'SG', 'pending', '', Date.now());
+  const headers = { 'CF-Connecting-IP': '198.51.100.20' };
+  assert.equal((await publicRequest(e, '/order/ORD-UNKNOWN', { headers })).status, 404, 'unknown ids spend the same budget');
+  for (let i = 0; i < 2; i++) {
+    const res = await publicRequest(e, '/order/ORD-0123456789', { headers });
+    assert.equal(res.status, 200, 'an id issued before the longer format still resolves');
+    assert.ok((await res.text()).includes('等待商家确认收款'));
+  }
+  const over = await publicRequest(e, '/order/ORD-0123456789', { headers });
+  assert.equal(over.status, 429);
+  assert.match(await over.text(), /Too many requests/);
+  // Another IP is unaffected.
+  assert.equal((await publicRequest(e, '/order/ORD-0123456789', { headers: { 'CF-Connecting-IP': '198.51.100.21' } })).status, 200);
+});
+
+test('admin orders metric counts active orders and warns when ADMIN is unset', async () => {
+  const e = env();
+  const insert = e.D1.sqlite.prepare(`INSERT INTO orders(id,plan_label,traffic_gb,days,price_cny,amount_cny,country,status,buyer_txn,created_ms,activated_ms,uuid)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`);
+  insert.run('ORD-ACTIVE', '日卡', 10, 1, 3, 3, 'SG', 'active', '', Date.now(), Date.now(), USER1);
+  insert.run('ORD-PENDING', '日卡', 10, 1, 3, 3, 'SG', 'pending', '', Date.now(), null, null);
+  const html = await (await request(e, '/admin/orders')).text();
+  assert.ok(html.includes('<span>已开通</span><strong>1</strong>'), 'approved orders are stored as active');
+  assert.ok(html.includes('尚未设置 ADMIN 管理员密码'), 'admin warns while the owner UUID is the only protection');
+});
+
+test('charging a disabled buyer fails as disabled, not as quota exhausted', async () => {
+  const e = env();
+  addUser(e, USER1, { totalGb: 1 });
+  const cfg = { ...mod.readConfig(e), uuid: USER1, total: 1024 ** 3, expires: Date.now() + 86400000, table: 'users' };
+  await mod.charge(e.D1, cfg, 100);
+  e.D1.sqlite.prepare('UPDATE users SET status=? WHERE uuid=?').run('disabled', USER1);
+  await assert.rejects(() => mod.charge(e.D1, cfg, 100), /Account disabled/);
+  assert.equal(e.D1.userUsed(USER1), 100, 'a connection open at disable time records no further usage');
+  e.D1.sqlite.prepare('UPDATE users SET status=? WHERE uuid=?').run('active', USER1);
+  await mod.charge(e.D1, cfg, 100);
+  assert.equal(e.D1.userUsed(USER1), 200, 're-enabling allows charging again');
 });

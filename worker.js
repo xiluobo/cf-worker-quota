@@ -223,12 +223,16 @@ export function readConfig(env) {
     // Security settings. Every one degrades gracefully when unset: the
     // defaults keep current behaviour (admin by UUID only, no Turnstile,
     // generous limits), so setting a var only tightens things.
-    maxConnections: intEnv(env.MAX_CONNECTIONS, 3, 1, 100),
+    // One VLESS TCP flow is one WebSocket, and a browser or app opens
+    // dozens at once, so the default must be far above a device count.
+    maxConnections: intEnv(env.MAX_CONNECTIONS, 64, 1, 512),
     adminPassword: String(env.ADMIN || '').trim(),
     turnstileSiteKey: String(env.TURNSTILE_SITE_KEY || '').trim(),
     turnstileSecretKey: String(env.TURNSTILE_SECRET_KEY || '').trim(),
     orderLimit: intEnv(env.ORDER_LIMIT, 5, 1, 1000),
     orderWindowMs: intEnv(env.ORDER_WINDOW_MS, 3600000, 60000, 86400000),
+    orderPageLimit: intEnv(env.ORDER_PAGE_LIMIT, 60, 1, 10000),
+    orderPageWindowMs: intEnv(env.ORDER_PAGE_WINDOW_MS, 3600000, 60000, 86400000),
     subFetchLimit: intEnv(env.SUB_FETCH_LIMIT, 48, 1, 10000),
     subFetchWindowMs: intEnv(env.SUB_FETCH_WINDOW_MS, 86400000, 60000, 604800000),
     rotateIntervalDays: intEnv(env.ROTATE_INTERVAL_DAYS, 30, 1, 365),
@@ -331,8 +335,11 @@ export async function getOrder(db, id) {
     activated_ms: row.activated_ms == null ? null : Number(row.activated_ms), uuid: row.uuid || null };
 }
 
+// The order id is the only credential for /order/<id>, which shows the
+// subscription after approval, so it needs bearer-token entropy (128 bits).
+// Lookup is by exact stored id, so shorter ids issued earlier still work.
 function randomOrderId() {
-  const bytes = new Uint8Array(5);
+  const bytes = new Uint8Array(16);
   crypto.getRandomValues(bytes);
   return 'ORD-' + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('').toUpperCase();
 }
@@ -626,8 +633,15 @@ export async function charge(db, cfg, bytes) {
   if (bytes > cfg.total) throw new PublicError('Quota exhausted', 403);
   if ((cfg.table || 'traffic') === 'users') {
     const row = await db.prepare(`UPDATE users SET used_bytes = used_bytes + ?
-      WHERE uuid = ? AND used_bytes <= ? - ? RETURNING used_bytes`).bind(bytes, cfg.uuid, cfg.total, bytes).first();
-    if (!row) throw new PublicError('Quota exhausted', 403);
+      WHERE uuid = ? AND status = 'active' AND used_bytes <= ? - ? RETURNING used_bytes`).bind(bytes, cfg.uuid, cfg.total, bytes).first();
+    if (!row) {
+      // Failure path only (the normal path stays one statement): a buyer
+      // disabled mid-connection must not be told their quota ran out.
+      const account = await db.prepare('SELECT status FROM users WHERE uuid = ?').bind(cfg.uuid).first();
+      if (!account) throw new PublicError('Account not found', 403);
+      if (account.status !== 'active') throw new PublicError('Account disabled', 403);
+      throw new PublicError('Quota exhausted', 403);
+    }
     return;
   }
   const row = await db.prepare(`INSERT INTO traffic (uuid, used_bytes, updated_at) VALUES (?, ?, ?)
@@ -983,6 +997,7 @@ function simplePage(title, body, imgSrc = "'none'", cspExtra = '', pageClass = '
     '.admin form{white-space:nowrap}',
     '.admin form button{min-height:38px;margin:3px 4px;padding:7px 10px;font-size:13px}',
     '.admin .muted{color:#d4dfeb}',
+    '.admin-warning{background:#fff4e5;border:1px solid #e8a13a;color:#6b3d00;border-radius:12px;padding:14px 16px;margin:14px 0;font-weight:650}',
     '@media(max-width:700px){main{width:calc(100% - 24px);margin:14px auto;padding-bottom:18px}.admin main{margin:14px auto}.admin-head{align-items:flex-start;flex-direction:column;padding:16px}.admin-section{padding:14px}.admin-nav a{padding:8px 11px}.metric-grid{grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}.metric strong{font-size:20px}}',
     '@media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;transition-duration:.01ms!important}}',
     '</style></head><body class="',
@@ -998,10 +1013,13 @@ function simplePage(title, body, imgSrc = "'none'", cspExtra = '', pageClass = '
   });
 }
 
-function adminPage(title, active, body) {
+function adminPage(title, active, body, cfg) {
+  const warning = cfg && !cfg.adminPassword
+    ? '<p class="admin-warning" role="alert">尚未设置 ADMIN 管理员密码：后台目前只靠 URL 里的站长 UUID 保护。请在 Cloudflare Worker 设置中添加 ADMIN（建议用密钥类型），设置后后台还需要登录密码。</p>'
+    : '';
   const nav = [['users', '用户管理'], ['orders', '订单管理'], ['audit', '审计日志']]
     .map(([key, label]) => '<a href="' + key + '"' + (key === active ? ' aria-current="page"' : '') + '>' + label + '</a>').join('');
-  const shell = '<header class="admin-head"><div><p class="admin-brand">cf-worker-quota</p><p>站长控制台 · ' + escapeHTML(title) + '</p></div><span class="muted">Cloudflare Worker</span></header><nav class="admin-nav" aria-label="管理导航">' + nav + '</nav>' + body;
+  const shell = '<header class="admin-head"><div><p class="admin-brand">cf-worker-quota</p><p>站长控制台 · ' + escapeHTML(title) + '</p></div><span class="muted">Cloudflare Worker</span></header><nav class="admin-nav" aria-label="管理导航">' + nav + '</nav>' + warning + body;
   return simplePage(title, shell, "'none'", '', 'admin');
 }
 
@@ -1026,7 +1044,7 @@ async function handlePublic(request, env, cfg, url, parts) {
     return response('Not found', 404);
   }
   if (parts[1] === 'order') {
-    if (parts.length === 3 && request.method === 'GET') return renderOrderPage(cfg, database(env), url, parts[2]);
+    if (parts.length === 3 && request.method === 'GET') return renderOrderPage(request, cfg, database(env), url, parts[2]);
     if (parts.length === 3) return response('Method not allowed', 405, undefined, { Allow: 'GET' });
     return response('Not found', 404);
   }
@@ -1120,8 +1138,17 @@ async function verifyTurnstile(cfg, token) {
   if (!data?.success) throw new PublicError('Human verification failed; please retry', 400);
 }
 
-async function renderOrderPage(cfg, db, url, orderId) {
+async function renderOrderPage(request, cfg, db, url, orderId) {
   const e = escapeHTML;
+  // The order id is a bearer credential: cap lookups per IP before touching
+  // the orders table, so enumeration is slow while a buyer refreshing the
+  // page while waiting for approval stays well under the default 60/hour.
+  // Like the other protective limits, a missing rate_limits table fails open.
+  try {
+    await checkRateLimit(db, 'order-page:' + clientIP(request), cfg.orderPageLimit, cfg.orderPageWindowMs);
+  } catch (error) {
+    if (error instanceof PublicError && error.status === 429) throw error;
+  }
   let order;
   try { order = await getOrder(db, orderId); } catch (error) { throw storageError(error); }
   if (!order) return response('Not found', 404);
@@ -1213,7 +1240,7 @@ async function handleAdmin(request, env, cfg, url, parts) {
     if (request.method === 'GET') {
       let rows;
       try { ({ results: rows } = await db.prepare('SELECT id, plan_label, traffic_gb, days, price_cny, amount_cny, country, status, buyer_txn, created_ms, activated_ms, uuid FROM orders ORDER BY created_ms DESC').bind().all()); } catch (error) { throw storageError(error); }
-      return renderAdminOrders(rows || [], url.pathname);
+      return renderAdminOrders(rows || [], url.pathname, cfg);
     }
     if (request.method === 'POST') return adminOrderAction(request, db, cfg, url);
     return response('Method not allowed', 405, undefined, { Allow: 'GET, POST' });
@@ -1222,7 +1249,7 @@ async function handleAdmin(request, env, cfg, url, parts) {
     if (request.method === 'GET') {
       let rows;
       try { ({ results: rows } = await db.prepare('SELECT id, ts, kind, uuid, detail, ip FROM audit_log ORDER BY ts DESC, id DESC LIMIT 100').bind().all()); } catch (error) { throw storageError(error); }
-      return renderAdminAudit(rows || []);
+      return renderAdminAudit(rows || [], cfg);
     }
     return response('Method not allowed', 405, undefined, { Allow: 'GET' });
   }
@@ -1254,10 +1281,10 @@ async function renderAdminUsers(rows, db, cfg) {
   }).join('')}</table></div></section>` : `<section class="admin-section"><p>暂无用户。</p></section>`;
   const active = enriched.filter(r => r.status === 'active').length;
   const remaining = enriched.reduce((sum, r) => sum + Math.max(0, Number(r.total_bytes) - Number(r.used_bytes ?? 0)), 0);
-  return adminPage('用户管理', 'users', adminMetrics([['用户总数', enriched.length], ['正常用户', active], ['剩余总流量', (remaining / GIB).toFixed(2) + ' GB']]) + body);
+  return adminPage('用户管理', 'users', adminMetrics([['用户总数', enriched.length], ['正常用户', active], ['剩余总流量', (remaining / GIB).toFixed(2) + ' GB']]) + body, cfg);
 }
 
-function renderAdminOrders(rows, path) {
+function renderAdminOrders(rows, path, cfg) {
   const e = escapeHTML;
   const body = rows.length ? `<section class="admin-section"><h2>订单列表</h2><div class="table-wrap" role="region" tabindex="0" aria-label="数据表格，可横向滚动"><table><tr><th>订单号</th><th>套餐</th><th>国家</th><th>金额</th><th>交易单号</th><th>状态</th><th>下单时间</th><th>操作</th></tr>${rows.map(r => {
     const action = r.status === 'pending'
@@ -1266,14 +1293,14 @@ function renderAdminOrders(rows, path) {
     return `<tr><td>${e(r.id)}</td><td>${e(r.plan_label)} · ${r.traffic_gb}G/${r.days}天</td><td>${e(countryLabel(r.country))}</td><td>¥${r.amount_cny}</td><td>${e(r.buyer_txn || '')}</td><td>${e(r.status)}</td><td>${e(new Date(Number(r.created_ms)).toISOString().slice(0, 10))}</td><td>${action}</td></tr>`;
   }).join('')}</table></div></section>` : `<section class="admin-section"><p>暂无订单。</p></section>`;
   const pending = rows.filter(r => r.status === 'pending').length;
-  const approved = rows.filter(r => r.status === 'approved').length;
-  return adminPage('订单管理', 'orders', adminMetrics([['订单总数', rows.length], ['待处理', pending], ['已开通', approved]]) + body);
+  const approved = rows.filter(r => r.status === 'active').length;
+  return adminPage('订单管理', 'orders', adminMetrics([['订单总数', rows.length], ['待处理', pending], ['已开通', approved]]) + body, cfg);
 }
 
-function renderAdminAudit(rows) {
+function renderAdminAudit(rows, cfg) {
   const e = escapeHTML;
   const body = rows.length ? `<section class="admin-section"><h2>最近 100 条记录</h2><div class="table-wrap" role="region" tabindex="0" aria-label="数据表格，可横向滚动"><table><tr><th>时间</th><th>事件</th><th>UUID</th><th>详情</th><th>IP</th></tr>${rows.map(r => `<tr><td>${e(new Date(Number(r.ts)).toISOString().slice(0, 19).replace('T', ' '))}</td><td>${e(r.kind)}</td><td>${r.uuid ? e(String(r.uuid).slice(0, 8)) + '…' : ''}</td><td>${e(r.detail || '')}</td><td>${e(r.ip || '')}</td></tr>`).join('')}</table></div></section>` : `<section class="admin-section"><p>暂无审计记录。</p></section>`;
-  return adminPage('审计日志', 'audit', adminMetrics([['记录数', rows.length], ['显示范围', '最近 100 条']]) + body);
+  return adminPage('审计日志', 'audit', adminMetrics([['记录数', rows.length], ['显示范围', '最近 100 条']]) + body, cfg);
 }
 
 // Admin user actions: rotate (one-click UUID rotation), disable / enable.
