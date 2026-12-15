@@ -14,6 +14,7 @@ on:
       - 'tsconfig.json'
       - 'scripts/**'
       - '.github/workflows/**'
+      - 'nodes/**'
   workflow_dispatch:
 
 permissions:
