@@ -1069,18 +1069,18 @@ function healthEnv(extra = {}) {
 async function applySchema(e) {
   e.D1.sqlite.exec(await readFile(new URL('../schema.sql', import.meta.url), 'utf8'));
 }
-async function healthIds(e) {
+async function healthIds(e, source = 'home') {
   const cfg = mod.readConfig(e);
-  return Promise.all(cfg.nodes.map(n => mod.nodeHealthId(HEALTH_SECRET, n)));
+  return Promise.all(cfg.nodes.map(n => mod.nodeHealthId(HEALTH_SECRET, n, source)));
 }
 function postReport(e, body, secret = HEALTH_SECRET) {
   return publicRequest(e, '/health/report', { method: 'POST',
     headers: { 'Content-Type': 'application/json', ...(secret ? { Authorization: 'Bearer ' + secret } : {}) },
-    body: typeof body === 'string' ? body : JSON.stringify(body) });
+    body: typeof body === 'string' ? body : JSON.stringify('source' in body ? body : { source: 'home', ...body }) });
 }
-async function reportBoth(e, checked = Date.now()) {
-  const [sg, jp] = await healthIds(e);
-  return postReport(e, { nodes: [
+async function reportBoth(e, checked = Date.now(), source = 'home') {
+  const [sg, jp] = await healthIds(e, source);
+  return postReport(e, { source, nodes: [
     { node_id: sg, status: 'ok', tls_ms: 8765, total_ms: 9876, colo: 'SIN', error: '', checked_ms: checked },
     { node_id: jp, status: 'fail', tls_ms: null, total_ms: 4000, colo: 'NRT', error: 'jp-down', checked_ms: checked },
   ] });
@@ -1116,6 +1116,8 @@ test('health report: 503 unconfigured, 401 wrong secret, malformed/oversized rej
     { nodes: [{ ...good, status: 'fail', error: HEALTH_SECRET }] },
     { nodes: [{ ...good, checked_ms: Date.now() - 2 * 86400000 }] },
     { nodes: [{ ...good, total_ms: -1 }] },
+    { source: 'moon', nodes: [good] },
+    { source: 'github', nodes: [good] },
   ];
   for (const body of bad) assert.equal((await postReport(e, body)).status, 400, JSON.stringify(body).slice(0, 80));
   assert.equal((await postReport(e, 'x'.repeat(262145))).status, 413, 'oversized body');
@@ -1123,7 +1125,7 @@ test('health report: 503 unconfigured, 401 wrong secret, malformed/oversized rej
     'rejected reports write nothing and spend no rate-limit budget');
   const res = await reportBoth(e);
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, updated: 2 });
+  assert.deepEqual(await res.json(), { ok: true, source: 'home', updated: 2 });
   const rows = e.D1.sqlite.prepare('SELECT * FROM node_health ORDER BY country').all();
   assert.deepEqual(rows.map(r => [r.country, r.status, r.colo, r.checks, r.successes]),
     [['JP', 'fail', 'NRT', 1, 0], ['SG', 'ok', 'SIN', 1, 1]],
@@ -1135,7 +1137,7 @@ test('health report: 503 unconfigured, 401 wrong secret, malformed/oversized rej
   assert.equal(e.D1.sqlite.prepare('SELECT MAX(checks) AS n FROM node_health').get().n, 1,
     'the rate-limited report wrote nothing');
   // A later report (window passed) accumulates checks/successes in place.
-  e.D1.sqlite.prepare("UPDATE rate_limits SET window_start = window_start - 61000 WHERE key = 'health-report'").run();
+  e.D1.sqlite.prepare("UPDATE rate_limits SET window_start = window_start - 61000 WHERE key = 'health-report-home'").run();
   assert.equal((await postReport(e, { nodes: [{ ...good, checked_ms: Date.now() }] })).status, 200);
   const sgRow = e.D1.sqlite.prepare('SELECT * FROM node_health WHERE node_id = ?').get(sg);
   assert.deepEqual([sgRow.checks, sgRow.successes, sgRow.total_ms], [2, 2, 90]);
@@ -1157,7 +1159,7 @@ test('admin node health: logged-in admin sees every node without hosts, unauthen
   const res = await request(e, '/admin/nodes', { headers: { Cookie: 'admin_session=' + session } });
   assert.equal(res.status, 200);
   const html = await res.text();
-  for (const shown of ['新加坡', '日本', '健康：正常', '健康：异常', 'SIN', 'NRT', 'jp-down', '成功 1/1', '成功 0/1', '最近入口检查'])
+  for (const shown of ['新加坡', '日本', '健康（家里）：正常', '健康（家里）：异常', 'SIN', 'NRT', 'jp-down', '成功 1/1', '成功 0/1', '最近入口检查'])
     assert.ok(html.includes(shown), shown);
   for (const leaked of ['entry-sg.example', 'entry-jp.example', HEALTH_SECRET])
     assert.ok(!html.includes(leaked), leaked);
@@ -1170,7 +1172,7 @@ test('buyer status page: own country only, missing table degrades, stale expires
   // No node_health table yet (schema.sql not applied): still 200, 未检查.
   let res = await buyer();
   assert.equal(res.status, 200, 'a missing health table never breaks the customer page');
-  assert.ok((await res.text()).includes('健康：未检查'));
+  assert.ok((await res.text()).includes('健康（家里）：未检查'));
   await applySchema(e);
   assert.equal((await reportBoth(e)).status, 200);
   res = await buyer();
@@ -1181,7 +1183,7 @@ test('buyer status page: own country only, missing table degrades, stale expires
   assert.match(csp, /script-src 'nonce-[0-9a-f]+'/);
   assert.match(csp, /frame-ancestors 'none'/);
   let html = await res.text();
-  assert.ok(html.includes('健康：正常') && html.includes('SIN') && html.includes('9876 ms'));
+  assert.ok(html.includes('健康（家里）：正常') && html.includes('SIN') && html.includes('9876 ms'));
   for (const leaked of ['日本', 'NRT', 'jp-down', '订单管理', '审计日志', '节点健康</a>', HEALTH_SECRET])
     assert.ok(!html.includes(leaked), leaked + ' must not reach an SG buyer');
   // The direct node link itself necessarily carries the entry host; the
@@ -1189,7 +1191,7 @@ test('buyer status page: own country only, missing table degrades, stale expires
   assert.ok(healthLines(html).every(line => !line.includes('example')), healthLines(html).join(' '));
   e.D1.sqlite.prepare('UPDATE node_health SET checked_ms = ?').run(Date.now() - 25 * 3600000);
   html = await (await buyer()).text();
-  assert.ok(html.includes('健康：已过期'), 'a record older than 24 h is expired, not current');
+  assert.ok(html.includes('健康（家里）：已过期'), 'a record older than 24 h is expired, not current');
   assert.ok(!healthLines(html).join(' ').includes('正常'));
   // Defense in depth: even a hand-edited row cannot inject markup.
   e.D1.sqlite.prepare("UPDATE node_health SET status = 'fail', colo = ?, error = ?, checked_ms = ? WHERE country = 'SG'")
@@ -1207,14 +1209,14 @@ test('paid order page: missing health table degrades; a record shows status and 
     .run('ORD-HEALTH', '日卡', 10, 1, 3, 3, 'SG', 'active', '', Date.now(), Date.now(), USER1);
   let res = await publicRequest(e, '/order/ORD-HEALTH');
   assert.equal(res.status, 200, 'a missing health table never breaks the order page');
-  assert.ok((await res.text()).includes('健康：未检查'));
+  assert.ok((await res.text()).includes('健康（家里）：未检查'));
   await applySchema(e);
   const checked = Date.now();
   assert.equal((await reportBoth(e, checked)).status, 200);
   res = await publicRequest(e, '/order/ORD-HEALTH');
   assert.equal(res.status, 200);
   const html = await res.text();
-  assert.ok(html.includes('健康：正常'));
+  assert.ok(html.includes('健康（家里）：正常'));
   assert.ok(html.includes('最近入口检查 ' + new Date(checked).toISOString().slice(0, 19).replace('T', ' ') + ' UTC'));
   for (const leaked of ['9876', '8765', ' ms', 'NRT', 'jp-down', '日本'])
     assert.ok(!html.includes(leaked), leaked);
@@ -1233,5 +1235,29 @@ test('health checks enabled: old subscription paths stay 410, usage and status s
   assert.equal((await request(e, '/usage')).status, 200);
   const page = await request(e);
   assert.equal(page.status, 200);
-  assert.ok((await page.text()).includes('健康：正常'), 'the owner status page shows health too');
+  assert.ok((await page.text()).includes('健康（家里）：正常'), 'the owner status page shows health too');
+});
+
+test('dual-source health: home and GitHub coexist, separate counters and rate limits, both displayed', async () => {
+  const e = healthEnv({ ADMIN: 's3cret' });
+  addUser(e, USER1, { country: 'SG' });
+  await applySchema(e);
+  const checked = Date.now();
+  assert.equal((await reportBoth(e, checked, 'home')).status, 200);
+  // Same minute, other source: not rate-limited by the home report.
+  const [gsg] = await healthIds(e, 'github');
+  assert.equal((await postReport(e, { source: 'github', nodes: [
+    { node_id: gsg, status: 'fail', tls_ms: null, total_ms: 4000, colo: '', error: 'gh-timeout', checked_ms: checked }] })).status, 200);
+  assert.equal((await reportBoth(e, checked, 'home')).status, 429, 'home still limited to one a minute');
+  const rows = e.D1.sqlite.prepare("SELECT * FROM node_health WHERE country='SG' ORDER BY status").all();
+  assert.equal(rows.length, 2, 'one row per source, neither overwrote the other');
+  assert.deepEqual(rows.map(x => [x.status, x.checks, x.successes]), [['fail',1,0],['ok',1,1]]);
+  const html = await (await worker.fetch(new Request('https://worker.example/' + USER1), e, context())).text();
+  assert.ok(html.includes('健康（家里）：正常') && html.includes('健康（GitHub）：异常') && html.includes('gh-timeout'));
+  assert.ok(html.indexOf('健康（家里）') < html.indexOf('健康（GitHub）'), 'home first');
+  for (const leaked of ['NRT','jp-down','日本']) assert.ok(!html.includes(leaked), leaked);
+  const login = await request(e, '/admin/login', formPost({ password: 's3cret' }));
+  const session = login.headers.get('Set-Cookie').match(/admin_session=([^;]+)/)[1];
+  const admin = await (await request(e, '/admin/nodes', { headers: { Cookie: 'admin_session=' + session } })).text();
+  assert.ok(admin.includes('健康（家里）') && admin.includes('健康（GitHub）') && admin.includes('gh-timeout'));
 });

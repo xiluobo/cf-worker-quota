@@ -12,7 +12,7 @@ test('deployment entry is the tested quota worker', () => {
 
 test('deploy workflow only runs on code paths, never on docs-only changes', async () => {
   const yml = await readFile(new URL('../.github/workflows/deploy.yml', import.meta.url), 'utf8');
-  for (const path of ['worker.js', 'static/**', 'tests/**', 'schema.sql', 'package.json', 'package-lock.json', 'tsconfig.json', 'scripts/**', '.github/workflows/**']) {
+  for (const path of ['worker.js', 'static/**', 'tests/**', 'schema.sql', 'package.json', 'package-lock.json', 'tsconfig.json', 'scripts/**', '.github/workflows/**', 'nodes/**']) {
     assert.ok(yml.includes(`- '${path}'`), `workflow triggers on ${path}`);
   }
   // Only the paths: block matters; the comment above it names the docs paths

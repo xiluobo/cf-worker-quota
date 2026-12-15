@@ -41,7 +41,7 @@ test('real workerd serves direct nodes, disables subscriptions and D1 prevents c
       if (!path) {
         const html = await res.text();
         assert.match(html, /vless:\/\//, 'status page carries direct nodes');
-        assert.match(html, /健康：未检查/, 'a missing node_health table degrades in real workerd too');
+        assert.match(html, /健康（家里）：未检查/, 'a missing node_health table degrades in real workerd too');
       }
     }
     for (const path of ['/ty', '/pty', '/cl', '/pcl', '/sb', '/psb', '/n1', '/qr/ty']) {
@@ -64,8 +64,8 @@ test('real workerd serves direct nodes, disables subscriptions and D1 prevents c
     await db.exec((await readFile(new URL('../schema.sql', import.meta.url), 'utf8'))
       .replace(/--.*$/gm, '').split(';').map(q => q.replace(/\s+/g, ' ').trim()).filter(Boolean).join(';\n'));
     const nodeId = createHash('sha256')
-      .update('cf-worker-quota:node-health:v1\ntest-health-secret\nwww.visa.com:80#JP').digest('hex');
-    const report = { nodes: [{ node_id: nodeId, status: 'ok', tls_ms: null, total_ms: 90,
+      .update('cf-worker-quota:node-health:v2\ntest-health-secret\nhome\nwww.visa.com:80#JP').digest('hex');
+    const report = { source: 'home', nodes: [{ node_id: nodeId, status: 'ok', tls_ms: null, total_ms: 90,
       colo: 'NRT', error: '', checked_ms: Date.now() }] };
     const post = secret => mf.dispatchFetch('https://worker.example/health/report', { method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + secret },
@@ -76,7 +76,7 @@ test('real workerd serves direct nodes, disables subscriptions and D1 prevents c
     const health = await db.prepare('SELECT country, status, colo, checks, successes FROM node_health').first();
     assert.deepEqual({ ...health }, { country: 'JP', status: 'ok', colo: 'NRT', checks: 1, successes: 1 });
     assert.match(await (await mf.dispatchFetch('https://worker.example/' + UUID)).text(),
-      /健康：正常/, 'the status page shows the reported health');
+      /健康（家里）：正常/, 'the status page shows the reported health');
     const wsResponse = await mf.dispatchFetch('https://worker.example/', {headers:{Upgrade:'websocket'}});
     assert.equal(wsResponse.status,101);
     const ws = wsResponse.webSocket;

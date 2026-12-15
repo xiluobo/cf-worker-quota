@@ -113,25 +113,20 @@ All of these degrade gracefully when their env vars are unset (current behaviour
 
 ## Node health checks
 
-Optional, and off until `NODE_HEALTH_SECRET` is set. An external prober checks each configured entry and reports to the Worker; the Worker itself never probes, so the numbers are from wherever the prober runs.
+Optional, and off until `NODE_HEALTH_SECRET` is set. Two vantage points report independently and are stored and shown per source, never overwriting each other: **home** (a representative home network) and **GitHub** (a GitHub Actions runner, US/EU — an entry answering there does not prove a China phone can use it). The Worker itself never probes. The source is salted into the hashed node id, so the existing ten-column `node_health` table needs no migration: one row per node per source, rate-limited per source (one accepted report a minute each).
 
-Setup:
+Setup (order matters):
 
-1. Run `schema.sql` on the bound D1 database (the deploy workflow already does this on every deploy; it is idempotent). This adds `node_health`.
-2. In the Worker's variables and secrets, add `NODE_HEALTH_SECRET` as a secret: a long random value used for nothing else. Never commit it or put it in a URL.
-3. From a network vantage point that matters to your buyers (a GitHub runner says nothing about a China phone), run the prober on a schedule of your choosing, e.g. hourly:
+1. The deploy workflow runs `schema.sql` idempotently on every deploy, and `nodes/**` changes now trigger it too, keeping prober lists in step with the deployed `NODES`.
+2. The repository owner personally creates the `NODE_HEALTH_SECRET` Actions secret under **Settings → Secrets and variables → Actions → New repository secret**: a long random value used nowhere else. Never commit it or paste it into chat or a URL.
+3. Manually run **Probe nodes (GitHub vantage)** once in Actions: it syncs that secret to Worker `cf-zjjd` (only when missing, or on a manual `sync_secret` rotation — not hourly, to avoid churning Worker versions), then probes as `github`. Hourly at :07 after that.
+4. Home Windows machine (Node.js 24+, git, always on, user logged in): clone this repo and run `powershell -ExecutionPolicy Bypass -File scripts\probe-home-setup.ps1`, entering the **same** secret at the hidden prompt. It is stored DPAPI-encrypted for the current user, a Task Scheduler job runs hourly at :37, and a first probe runs immediately. Each run does `git pull --ff-only` first and skips probing if that fails. Logs (timestamps and counts only) live in `%LOCALAPPDATA%\cf-worker-quota\probe-home.log`.
 
-   ```sh
-   NODE_HEALTH_SECRET=... WORKER_URL=https://your-worker.example node scripts/probe-nodes.mjs
-   ```
+Verify on `/UUID/admin/nodes` (both sources per node); buyer pages show only their country, home first; the order page shows no milliseconds. Older than 24 h is 已过期; a missing table or D1 failure is 未检查.
 
-   `--nodes FILE` picks the node list (default `nodes/cloudflare.txt`, `host:port#CC` per line) and it must match the deployed `NODES` list — entries the Worker does not have configured make it reject the whole report. `--dry-run` probes and prints a summary without sending; `--help` lists the rest.
+Disable: turn off the Probe nodes workflow in Actions; at home `Disable-ScheduledTask -TaskName 'cf-worker-quota home probe'` (removal: see the setup script header). Rotation: change the Actions secret, dispatch the workflow with `sync_secret`, then re-run the home setup; old rows orphan and refill.
 
-What a check is: a TLS entry gets one TLS connection (SNI = the Worker hostname) plus one `GET /cdn-cgi/trace`; a non-TLS entry gets a bare TCP connect, which proves reachability only. It never opens a tunnel and never sends a UUID, so "正常" means the entry answered from the prober's network, not that a buyer's tunnel will work.
-
-What is stored: one row per node in `node_health`, keyed by a secret-salted SHA-256 of `host:port#country`. The table holds no host, node link, UUID, or secret — only status, TLS/total milliseconds, colo, a short error code, the check time, and check/success counts. The country comes from the Worker's own configuration, unknown or duplicate nodes and unknown fields are rejected, and at most one report a minute is accepted (429 beyond that).
-
-What pages show: a buyer's status page shows health for their purchased country only; the paid order page shows status and the last entry check time without milliseconds; `/UUID/admin/nodes` shows every node. A record older than 24 h shows 已过期, and a missing table or failed D1 read shows 未检查 — health display never breaks a page. Rotating `NODE_HEALTH_SECRET` orphans old rows (their hashed ids no longer match); the next report refills them.
+A TLS entry gets one TLS connection plus `GET /cdn-cgi/trace`; a non-TLS entry a bare TCP connect. Probing never opens a tunnel or sends a UUID, so 正常 only means the entry answered from that vantage point. The table holds no host, link, UUID, or secret; country comes from the Worker's configuration, and unknown sources/nodes/fields are rejected.
 
 ## Quota and billing model
 

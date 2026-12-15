@@ -607,10 +607,17 @@ export async function isUsageSpike(db, user, threshold, windowMs) {
 // report. Reads degrade to "未检查" when the table is missing or D1 fails, so
 // health display can never break a customer page. Rotating the secret
 // orphans old rows (their ids no longer match); the next report refills them.
+// Two vantage points report independently -- `home` (a representative home
+// network) and `github` (a GitHub Actions runner, US/EU) -- and the source
+// is salted into the hashed id, so each source gets its own row in the
+// existing ten-column table: no schema migration, and neither prober can
+// overwrite or mix into the other's record or counters.
 const HEALTH_STALE_MS = 86400000;
 const HEALTH_REPORT_MAX_BYTES = 262144;
 const HEALTH_REPORT_MAX_NODES = 2000;
 const HEALTH_FIELDS = new Set(['node_id', 'status', 'tls_ms', 'total_ms', 'colo', 'error', 'checked_ms']);
+// Display order: the home network first (it represents buyers), then GitHub.
+const HEALTH_SOURCES = [['home', '家里'], ['github', 'GitHub']];
 
 function nodeHealthKey(node) {
   return String(node.host || '').toLowerCase() + ':' + node.port + '#' + String(node.country || '').toUpperCase();
@@ -618,9 +625,9 @@ function nodeHealthKey(node) {
 
 // Secret-salted hashed node id. scripts/probe-nodes.mjs computes the same
 // value; keep the two formats in step (a test cross-checks them).
-export async function nodeHealthId(secret, node) {
+export async function nodeHealthId(secret, node, source = 'home') {
   const hash = await crypto.subtle.digest('SHA-256',
-    encoder.encode('cf-worker-quota:node-health:v1\n' + secret + '\n' + nodeHealthKey(node)));
+    encoder.encode('cf-worker-quota:node-health:v2\n' + secret + '\n' + source + '\n' + nodeHealthKey(node)));
   return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
 }
 
@@ -634,14 +641,20 @@ export async function getNodeHealth(db, cfg, nodes) {
   const found = new Map();
   try {
     if (!cfg.nodeHealthSecret || !nodes?.length) return found;
-    const ids = await Promise.all(nodes.map(n => nodeHealthId(cfg.nodeHealthSecret, n)));
-    const byId = new Map(ids.map((id, i) => [id, nodes[i]]));
+    const byId = new Map();
+    for (const [source] of HEALTH_SOURCES) {
+      const ids = await Promise.all(nodes.map(n => nodeHealthId(cfg.nodeHealthSecret, n, source)));
+      ids.forEach((id, i) => byId.set(id, { node: nodes[i], source }));
+    }
     const { results } = await db.prepare(`SELECT node_id, country, status, tls_ms, total_ms, colo, error,
       checked_ms, checks, successes FROM node_health`).bind().all();
     for (const row of results || []) {
-      const node = byId.get(String(row.node_id || ''));
-      if (node && String(row.country || '').toUpperCase() === String(node.country || '').toUpperCase())
-        found.set(nodeHealthKey(node), row);
+      const hit = byId.get(String(row.node_id || ''));
+      if (hit && String(row.country || '').toUpperCase() === String(hit.node.country || '').toUpperCase()) {
+        const key = nodeHealthKey(hit.node);
+        if (!found.has(key)) found.set(key, {});
+        found.get(key)[hit.source] = row;
+      }
     }
   } catch { return new Map(); }
   return found;
@@ -651,15 +664,19 @@ export async function getNodeHealth(db, cfg, nodes) {
 // HTML-escaped here even though the report endpoint validates them, so a
 // hand-edited or legacy row cannot inject markup. `showMs` is off for the
 // order page, which shows status and check time only.
-export function healthLine(row, { showMs = true, counts = false } = {}) {
+export function healthLine(rows, options = {}) {
+  return HEALTH_SOURCES.map(([source, label]) => healthSourceLine(label, rows?.[source], options)).join('');
+}
+
+function healthSourceLine(label, row, { showMs = true, counts = false } = {}) {
   const e = escapeHTML;
   const checked = Number(row?.checked_ms);
-  if (!row || !Number.isFinite(checked) || checked <= 0 || checked > 8640000000000000) return '<p class="health-line">健康：未检查</p>';
+  if (!row || !Number.isFinite(checked) || checked <= 0 || checked > 8640000000000000) return '<p class="health-line">健康（' + label + '）：未检查</p>';
   const when = e(new Date(checked).toISOString().slice(0, 19).replace('T', ' ') + ' UTC');
   if (Date.now() - checked > HEALTH_STALE_MS)
-    return '<p class="health-line">健康：已过期 · 最近入口检查 ' + when + '</p>';
+    return '<p class="health-line">健康（' + label + '）：已过期 · 最近入口检查 ' + when + '</p>';
   const status = row.status === 'ok' ? '正常' : row.status === 'fail' ? '异常' : e(row.status || '未检查');
-  const parts = ['健康：' + status];
+  const parts = ['健康（' + label + '）：' + status];
   if (showMs && Number.isFinite(Number(row.total_ms)) && row.total_ms !== null) parts.push(e(row.total_ms) + ' ms');
   if (showMs && Number.isFinite(Number(row.tls_ms)) && row.tls_ms !== null) parts.push('TLS ' + e(row.tls_ms) + ' ms');
   if (row.colo) parts.push('机房 ' + e(row.colo));
@@ -679,7 +696,8 @@ function healthMs(value, field) {
 // POST /health/report. 503 when NODE_HEALTH_SECRET is unset, 401 on a wrong
 // secret, 413 on an oversized body, 400 on anything malformed (unknown
 // fields included, so a report cannot smuggle hosts or credentials into the
-// table), and at most one accepted report per minute (429). Validation runs
+// table), and at most one accepted report per minute per source (429),
+// so the home and GitHub probers never rate-limit each other. Validation runs
 // before the rate-limit hit and before any write, so a rejected report
 // neither writes rows nor spends the minute. Unlike the protective page
 // limits this fails closed: a missing rate_limits/node_health table is a
@@ -698,10 +716,11 @@ async function handleNodeHealthReport(request, db, cfg) {
   let body;
   try { body = JSON.parse(text); } catch { throw new PublicError('Invalid health report JSON', 400); }
   if (!body || typeof body !== 'object' || Array.isArray(body)
-    || Object.keys(body).some(k => k !== 'nodes')
+    || Object.keys(body).some(k => k !== 'nodes' && k !== 'source')
+    || !HEALTH_SOURCES.some(([source]) => source === body.source)
     || !Array.isArray(body.nodes) || !body.nodes.length || body.nodes.length > HEALTH_REPORT_MAX_NODES)
     throw new PublicError('Invalid health report', 400);
-  const ids = await Promise.all(cfg.nodes.map(n => nodeHealthId(cfg.nodeHealthSecret, n)));
+  const ids = await Promise.all(cfg.nodes.map(n => nodeHealthId(cfg.nodeHealthSecret, n, body.source)));
   const known = new Map(ids.map((id, i) => [id, cfg.nodes[i]]));
   const now = Date.now();
   const seen = new Set();
@@ -732,7 +751,7 @@ async function handleNodeHealthReport(request, db, cfg) {
       total_ms: healthMs(entry.total_ms, 'total_ms'), colo, error, checked_ms: checked };
   });
   try {
-    await checkRateLimit(db, 'health-report', 1, 60000);
+    await checkRateLimit(db, 'health-report-' + body.source, 1, 60000);
     for (const r of rows) {
       await db.prepare(`INSERT INTO node_health (node_id, country, status, tls_ms, total_ms, colo, error, checked_ms, checks, successes)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
@@ -744,7 +763,7 @@ async function handleNodeHealthReport(request, db, cfg) {
           r.status === 'ok' ? 1 : 0).first();
     }
   } catch (error) { throw storageError(error); }
-  return response(JSON.stringify({ ok: true, updated: rows.length }), 200, 'application/json; charset=utf-8');
+  return response(JSON.stringify({ ok: true, source: body.source, updated: rows.length }), 200, 'application/json; charset=utf-8');
 }
 
 // Display name for a node: country-flag base name plus live remaining traffic

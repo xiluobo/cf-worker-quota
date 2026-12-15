@@ -3,7 +3,7 @@
 //
 // Run it from a network vantage point that matters (the same caveat as
 // scan-ips.mjs: a GitHub runner says nothing about a China phone), on a
-// schedule of your choosing; the Worker accepts at most one report a minute
+// schedule of your choosing; the Worker accepts at most one report a minute per source (home/github)
 // and pages mark results older than 24 h as 已过期.
 //
 // A TLS entry gets one TLS connection (SNI = the Worker hostname, or
@@ -26,9 +26,9 @@ import { CF_TLS_PORTS, probe as tlsProbe } from './scan-ips.mjs';
 import { parseNodes } from './update-nodes.mjs';
 
 // Same format as nodeHealthId() in worker.js; a test cross-checks them.
-export function nodeIdFor(secret, node) {
+export function nodeIdFor(secret, node, source = 'home') {
   const key = `${String(node.host).toLowerCase()}:${node.port}#${String(node.country || '').toUpperCase()}`;
-  return createHash('sha256').update(`cf-worker-quota:node-health:v1\n${secret}\n${key}`).digest('hex');
+  return createHash('sha256').update(`cf-worker-quota:node-health:v2\n${secret}\n${source}\n${key}`).digest('hex');
 }
 
 // host:port#CC lines (the nodes/cloudflare.txt shape, validated by
@@ -95,11 +95,13 @@ export async function probeNodes(nodes, { probeImpl = defaultProbe, concurrency 
 
 // The wire report: hashed ids and measurements only. No host, no country
 // claim (the Worker derives it), no secret.
-export function buildReport(nodes, results, secret) {
-  return { nodes: nodes.map((node, i) => {
+export const HEALTH_SOURCES = ['home', 'github'];
+export function buildReport(nodes, results, secret, source = 'home') {
+  if (!HEALTH_SOURCES.includes(source)) throw new Error('--source must be home or github');
+  return { source, nodes: nodes.map((node, i) => {
     const r = results[i] || { ok: false, error: 'probe-failed' };
     return {
-      node_id: nodeIdFor(secret, node),
+      node_id: nodeIdFor(secret, node, source),
       status: r.ok ? 'ok' : 'fail',
       tls_ms: Number.isInteger(r.tlsMs) ? r.tlsMs : null,
       total_ms: Number.isInteger(r.latencyMs) ? r.latencyMs : null,
@@ -125,7 +127,7 @@ export async function sendReport({ url, secret, report, fetchImpl = fetch }) {
 
 export function parseArgs(argv, env = process.env) {
   const o = { url: env.WORKER_URL || '', nodes: null, domain: '', concurrency: 10,
-    timeoutMs: 4000, dryRun: false };
+    timeoutMs: 4000, dryRun: false, source: '' };
   const num = (v, name) => { const n = Number(v); if (!Number.isFinite(n) || n <= 0) throw new Error(`${name} needs a positive number`); return n; };
   for (let i = 0; i < argv.length; i++) {
     const [flag, inline] = argv[i].split('=');
@@ -135,10 +137,12 @@ export function parseArgs(argv, env = process.env) {
     else if (flag === '--domain') o.domain = value();
     else if (flag === '--concurrency') o.concurrency = Math.max(1, Math.min(50, num(value(), flag)));
     else if (flag === '--timeout') o.timeoutMs = num(value(), flag);
+    else if (flag === '--source') o.source = value();
     else if (flag === '--dry-run') o.dryRun = true;
     else if (flag === '--help' || flag === '-h') o.help = true;
     else throw new Error(`Unknown option ${flag}`);
   }
+  if (o.source && !HEALTH_SOURCES.includes(o.source)) throw new Error('--source must be home or github');
   if (o.domain && !/^(?:[a-z0-9-]+\.)+[a-z]{2,}$/i.test(o.domain)) throw new Error('--domain must be a hostname');
   return o;
 }
@@ -148,6 +152,7 @@ const HELP = `Usage: NODE_HEALTH_SECRET=... node scripts/probe-nodes.mjs [option
   --nodes FILE     host:port#CC list matching the deployed NODES (default nodes/cloudflare.txt)
   --domain HOST    TLS SNI / Host for /cdn-cgi/trace (default: the Worker hostname)
   --concurrency N  parallel probes (default 10)   --timeout MS  per-probe timeout (default 4000)
+  --source SOURCE  home or github (required to send; records are kept per source)
   --dry-run        probe and print a summary, send nothing
 Latency is from this machine. Run it where your buyers are.`;
 
@@ -158,6 +163,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const secret = String(process.env.NODE_HEALTH_SECRET || '').trim();
     if (!secret) throw new Error('Set NODE_HEALTH_SECRET (the same secret as on the Worker).');
     if (!o.url && !o.dryRun) throw new Error('Set --url or WORKER_URL.');
+    if (!o.source && !o.dryRun) throw new Error('Set --source home or --source github.');
     const nodes = parseNodeEntries(await readFile(
       o.nodes || new URL('../nodes/cloudflare.txt', import.meta.url), 'utf8'));
     const domain = o.domain || (o.url ? new URL(o.url).hostname : 'www.cloudflare.com');
@@ -166,7 +172,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     if (o.dryRun) {
       console.log(`Dry run: ${ok}/${nodes.length} entries reachable from this machine; nothing sent.`);
     } else {
-      const sent = await sendReport({ url: o.url, secret, report: buildReport(nodes, results, secret) });
+      const sent = await sendReport({ url: o.url, secret, report: buildReport(nodes, results, secret, o.source) });
       console.log(`Reported ${sent.updated} nodes (${ok} reachable from this machine).`);
     }
   } catch (e) { console.error(e.message); process.exitCode = 1; }

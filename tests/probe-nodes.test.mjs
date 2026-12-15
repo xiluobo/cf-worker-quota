@@ -33,7 +33,12 @@ test('probe-nodes report carries hashed ids only, never hosts or the secret', as
       throw Object.assign(new Error('connect ECONNRESET 2001:db8::1'), { code: 'ECONNRESET' });
     } });
   assert.ok(peak <= 2, 'concurrency is bounded');
-  const report = buildReport(nodes, results, SECRET);
+  const report = buildReport(nodes, results, SECRET, 'github');
+  assert.equal(report.source, 'github');
+  assert.notEqual(nodeIdFor(SECRET, nodes[0], 'home'), nodeIdFor(SECRET, nodes[0], 'github'), 'ids are salted with the source');
+  assert.throws(() => buildReport(nodes, results, SECRET, 'moon'), /source/);
+  assert.throws(() => parseArgs(['--source', 'moon']), /source/);
+  assert.equal(parseArgs(['--source', 'home']).source, 'home');
   assert.deepEqual(report.nodes.map(n => [n.status, n.tls_ms, n.total_ms, n.colo, n.error, n.checked_ms]), [
     ['ok', 40, 90, 'SIN', '', 1700000000000],
     ['fail', null, 4000, '', 'timeout', 1700000000000],

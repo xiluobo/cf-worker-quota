@@ -106,25 +106,20 @@
 
 ## 节点健康检查
 
-可选功能，不设置 `NODE_HEALTH_SECRET` 就不启用。由外部探测脚本检查每个配置入口再上报给 Worker；Worker 自己从不探测，所以数据代表的是探测脚本所在网络看到的情况。
+可选功能，不设置 `NODE_HEALTH_SECRET` 就不启用。两个观测点独立上报、按来源分开存和显示，互不覆盖：**家里**（`home`，代表买家网络的家中机器）和 **GitHub**（`github`，GitHub Actions runner，美国/欧洲——只说明入口从 GitHub 网络有响应，不代表中国手机能用）。Worker 自己从不探测。来源加盐进节点哈希 ID，所以现有十列 `node_health` 表无需迁移，每节点每来源一行；限流也按来源（每来源每分钟一次）。
 
-设置方法：
+设置方法（顺序重要）：
 
-1. 在绑定的 D1 数据库上执行 `schema.sql`（部署工作流每次部署都会执行，幂等），新增 `node_health` 表。
-2. 在 Worker 的变量与密钥中添加 `NODE_HEALTH_SECRET`，选密钥类型，填一串只用于此处的够长随机值。不要提交到仓库，也不要放进 URL。
-3. 在对你的买家有代表性的网络位置（GitHub runner 说明不了中国手机的情况），按你定的周期运行探测脚本，例如每小时一次：
+1. 部署工作流每次部署都会幂等执行 `schema.sql`；`nodes/**` 变更也会触发部署，保证探测列表与线上 `NODES` 一致。
+2. 仓库所有者本人在 GitHub 仓库 **Settings → Secrets and variables → Actions → New repository secret** 新建 `NODE_HEALTH_SECRET`，填一串只用于此处的够长随机值。不要提交到仓库，也不要发到聊天或 URL 里。
+3. 在 Actions 里手动运行一次 **Probe nodes (GitHub vantage)**：它会把该 secret 同步为 Worker `cf-zjjd` 的 secret（仅在缺失时，或手动勾选 `sync_secret` 轮换时；不会每小时重写以免刷 Worker 版本），然后以 `github` 来源探测上报。之后每小时 :07 自动运行。
+4. 家里 Windows 机器（需 Node.js 24+、git、常开并保持该用户登录）：克隆本仓库后运行 `powershell -ExecutionPolicy Bypass -File scripts\probe-home-setup.ps1`，按隐藏输入填**同一个** `NODE_HEALTH_SECRET`。它以 DPAPI（当前用户）加密保存，注册每小时 :37 的计划任务并立即试跑一次；每次运行先 `git pull --ff-only`，失败就不探测，避免用过期节点列表。日志在 `%LOCALAPPDATA%\cf-worker-quota\probe-home.log`，只有时间和计数摘要。
 
-   ```sh
-   NODE_HEALTH_SECRET=... WORKER_URL=https://your-worker.example node scripts/probe-nodes.mjs
-   ```
+验证：`/UUID/admin/nodes` 应同时看到“健康（家里）”和“健康（GitHub）”；买家状态页只显示所购国家、家里在前；订单页不显示毫秒。记录超过 24 小时显示“已过期”，表不存在或 D1 读取失败显示“未检查”。
 
-   `--nodes FILE` 指定节点列表（默认 `nodes/cloudflare.txt`，每行 `host:port#CC`），必须和线上部署的 `NODES` 一致——Worker 没配置的条目会让整份上报被拒绝。`--dry-run` 只探测并打印摘要、不发送；其余参数见 `--help`。
+停用：GitHub 路线在 Actions 里禁用 Probe nodes 工作流；家里路线 `Disable-ScheduledTask -TaskName 'cf-worker-quota home probe'`，删除见 `scripts/probe-home-setup.ps1` 头部注释。轮换密钥：先改 Actions secret，再手动运行工作流并勾选 `sync_secret`，然后在家里重跑 setup 脚本；旧行因哈希对不上失效，下一次上报重新填上。
 
-检查内容：TLS 入口做一次 TLS 连接（SNI 为 Worker 域名）加一次 `GET /cdn-cgi/trace`；非 TLS 入口只做一次 TCP 连接，只能证明可达。探测从不开隧道、从不发送 UUID，所以“正常”只表示该入口从探测脚本的网络有响应，不保证买家的隧道一定能用。
-
-存储内容：`node_health` 每节点一行，键是 `host:port#国家` 的密钥加盐 SHA-256。表里没有主机、节点链接、UUID 或密钥，只有状态、TLS/总毫秒、机房、短错误码、检查时间和检查/成功次数。国家取自 Worker 自己的配置；未知或重复节点、未知字段都会被拒绝；每分钟最多接受一次上报（超过返回 429）。
-
-页面显示：买家状态页只显示他所购国家的健康状态；已开通订单页显示状态和最近入口检查时间，不显示毫秒；`/UUID/admin/nodes` 显示全部节点。记录超过 24 小时显示“已过期”；表不存在或 D1 读取失败显示“未检查”——健康显示永远不会把页面弄坏。轮换 `NODE_HEALTH_SECRET` 后旧行会因哈希对不上而失效，下一次上报会重新填上。
+检查内容：TLS 入口做一次 TLS 连接（SNI 为 Worker 域名）加一次 `GET /cdn-cgi/trace`；非 TLS 入口只做一次 TCP 连接，只能证明可达。探测从不开隧道、从不发送 UUID，所以“正常”只表示该入口从该观测点有响应，不保证买家的隧道一定能用。表里没有主机、节点链接、UUID 或密钥；国家取自 Worker 自己的配置，未知来源/节点/字段都会被拒绝。
 
 ## 故障排查（Error 1101 / 503）
 
