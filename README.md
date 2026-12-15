@@ -61,6 +61,7 @@ After publishing, open `https://<your-domain>/<your-UUID>` on the Worker's real 
 | `SUB_FETCH_LIMIT` / `SUB_FETCH_WINDOW_MS` | No | Unused since subscription routes were disabled; parsed only for old-environment compatibility. |
 | `ROTATE_INTERVAL_DAYS` | No | Buyer self-service UUID rotation interval: default `30` days. |
 | `SPIKE_THRESHOLD` / `SPIKE_WINDOW_MS` | No | Usage-spike flag: default `0.5` (50% of quota) burned within `86400000` ms (24 h) flags the buyer in admin for manual review. A value above 1 is read as a percent (50 = 50%). Flag only, never auto-disables. |
+| `NODE_HEALTH_SECRET` | No | Enables node health checks. A long random secret (secret type), shared only with `scripts/probe-nodes.mjs`; it authenticates `POST /health/report` and salts the hashed node ids. Unset = the endpoint returns 503 and pages show 未检查. See Node health checks. |
 
 Default entries are carried over from the original configuration and are not speed-tested or guaranteed reachable. Do not treat a country label as evidence of the exit region.
 
@@ -79,6 +80,8 @@ Default entries are carried over from the original configuration and are not spe
 | `/order/<id>` | Order status page: pending, active (direct nodes for the purchased country), or rejected |
 | `/UUID/admin/users` | Owner only: read-only list of buyer accounts (UUID truncated, country, quota, expiry, status) |
 | `/UUID/admin/orders` | Owner only: order list with approve / reject actions for pending orders |
+| `/UUID/admin/nodes` | Owner only: every configured node with its latest health (names and countries only, no hosts) |
+| `POST /health/report` | Node health report from `scripts/probe-nodes.mjs`; `Authorization: Bearer <NODE_HEALTH_SECRET>`, at most one accepted report a minute |
 
 Direct node links contain connection credentials — share them only with people allowed to use the node.
 
@@ -107,6 +110,28 @@ All of these degrade gracefully when their env vars are unset (current behaviour
 - **IP/region binding**: the IP + country a buyer first connects from is recorded (`user_meta`); a later country change is flagged IP/地区变化 in admin. Flag only, never blocks — a bare IP change inside one country is normal and is shown but does not flag.
 - **Audit log** (`audit_log` table, listed at `/UUID/admin/audit`): admin actions (approve, reject, rotate, self_rotate, disable, enable) and security events (bad UUID guesses, quota blocks). Security events are throttled to one row per (kind, key) per hour. Prune old rows periodically; the worker never deletes from this table.
 - **Dashboard-level (not code, still to set up in Cloudflare)**: WAF rate-limiting rules on the zone, and Cloudflare Access protecting the admin path.
+
+## Node health checks
+
+Optional, and off until `NODE_HEALTH_SECRET` is set. An external prober checks each configured entry and reports to the Worker; the Worker itself never probes, so the numbers are from wherever the prober runs.
+
+Setup:
+
+1. Run `schema.sql` on the bound D1 database (the deploy workflow already does this on every deploy; it is idempotent). This adds `node_health`.
+2. In the Worker's variables and secrets, add `NODE_HEALTH_SECRET` as a secret: a long random value used for nothing else. Never commit it or put it in a URL.
+3. From a network vantage point that matters to your buyers (a GitHub runner says nothing about a China phone), run the prober on a schedule of your choosing, e.g. hourly:
+
+   ```sh
+   NODE_HEALTH_SECRET=... WORKER_URL=https://your-worker.example node scripts/probe-nodes.mjs
+   ```
+
+   `--nodes FILE` picks the node list (default `nodes/cloudflare.txt`, `host:port#CC` per line) and it must match the deployed `NODES` list — entries the Worker does not have configured make it reject the whole report. `--dry-run` probes and prints a summary without sending; `--help` lists the rest.
+
+What a check is: a TLS entry gets one TLS connection (SNI = the Worker hostname) plus one `GET /cdn-cgi/trace`; a non-TLS entry gets a bare TCP connect, which proves reachability only. It never opens a tunnel and never sends a UUID, so "正常" means the entry answered from the prober's network, not that a buyer's tunnel will work.
+
+What is stored: one row per node in `node_health`, keyed by a secret-salted SHA-256 of `host:port#country`. The table holds no host, node link, UUID, or secret — only status, TLS/total milliseconds, colo, a short error code, the check time, and check/success counts. The country comes from the Worker's own configuration, unknown or duplicate nodes and unknown fields are rejected, and at most one report a minute is accepted (429 beyond that).
+
+What pages show: a buyer's status page shows health for their purchased country only; the paid order page shows status and the last entry check time without milliseconds; `/UUID/admin/nodes` shows every node. A record older than 24 h shows 已过期, and a missing table or failed D1 read shows 未检查 — health display never breaks a page. Rotating `NODE_HEALTH_SECRET` orphans old rows (their hashed ids no longer match); the next report refills them.
 
 ## Quota and billing model
 

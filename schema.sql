@@ -99,3 +99,23 @@ CREATE TABLE IF NOT EXISTS audit_log (
   ip TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log (ts);
+
+-- Latest node health check, one row per configured node, written only by
+-- POST /health/report (NODE_HEALTH_SECRET). `node_id` is a secret-salted
+-- SHA-256 of host:port#country: this table deliberately holds no host, node
+-- link, UUID, or secret, and its columns are exactly the ten below. The
+-- country comes from the Worker's own node configuration, not the report.
+-- checks/successes accumulate across reports; every other column is the
+-- latest result. Missing table = pages show 未检查, never an error.
+CREATE TABLE IF NOT EXISTS node_health (
+  node_id TEXT PRIMARY KEY,
+  country TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL,
+  tls_ms INTEGER,
+  total_ms INTEGER,
+  colo TEXT NOT NULL DEFAULT '',
+  error TEXT NOT NULL DEFAULT '',
+  checked_ms INTEGER NOT NULL,
+  checks INTEGER NOT NULL DEFAULT 0,
+  successes INTEGER NOT NULL DEFAULT 0
+);

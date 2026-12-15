@@ -224,6 +224,7 @@ export function readConfig(env) {
     // dozens at once, so the default must be far above a device count.
     maxConnections: intEnv(env.MAX_CONNECTIONS, 64, 1, 512),
     adminPassword: String(env.ADMIN || '').trim(),
+    nodeHealthSecret: String(env.NODE_HEALTH_SECRET || '').trim(),
     turnstileSiteKey: String(env.TURNSTILE_SITE_KEY || '').trim(),
     turnstileSecretKey: String(env.TURNSTILE_SECRET_KEY || '').trim(),
     orderLimit: intEnv(env.ORDER_LIMIT, 5, 1, 1000),
@@ -596,6 +597,156 @@ export async function isUsageSpike(db, user, threshold, windowMs) {
   } catch { return false; }
 }
 
+// ---- Node health checks (node_health table) ----
+// An external prober (scripts/probe-nodes.mjs, run from a network vantage
+// point that matters) checks each configured entry and POSTs one report to
+// /health/report with `Authorization: Bearer <NODE_HEALTH_SECRET>`. A node is
+// identified only by a secret-salted SHA-256 of host:port#country, so the
+// table never holds a host, a node link, a UUID, or any secret; the country
+// stored is always taken from the Worker's own configuration, never from the
+// report. Reads degrade to "未检查" when the table is missing or D1 fails, so
+// health display can never break a customer page. Rotating the secret
+// orphans old rows (their ids no longer match); the next report refills them.
+const HEALTH_STALE_MS = 86400000;
+const HEALTH_REPORT_MAX_BYTES = 262144;
+const HEALTH_REPORT_MAX_NODES = 2000;
+const HEALTH_FIELDS = new Set(['node_id', 'status', 'tls_ms', 'total_ms', 'colo', 'error', 'checked_ms']);
+
+function nodeHealthKey(node) {
+  return String(node.host || '').toLowerCase() + ':' + node.port + '#' + String(node.country || '').toUpperCase();
+}
+
+// Secret-salted hashed node id. scripts/probe-nodes.mjs computes the same
+// value; keep the two formats in step (a test cross-checks them).
+export async function nodeHealthId(secret, node) {
+  const hash = await crypto.subtle.digest('SHA-256',
+    encoder.encode('cf-worker-quota:node-health:v1\n' + secret + '\n' + nodeHealthKey(node)));
+  return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+// Health rows for the given nodes, keyed by nodeHealthKey. Only rows whose id
+// matches a given node *and* whose stored country matches that node's
+// configured country are returned, so a buyer page (already filtered to the
+// purchased country) can never surface another country's health data.
+// Returns an empty map when the secret is unset, the table is missing, or
+// the D1 read fails. Never throws.
+export async function getNodeHealth(db, cfg, nodes) {
+  const found = new Map();
+  try {
+    if (!cfg.nodeHealthSecret || !nodes?.length) return found;
+    const ids = await Promise.all(nodes.map(n => nodeHealthId(cfg.nodeHealthSecret, n)));
+    const byId = new Map(ids.map((id, i) => [id, nodes[i]]));
+    const { results } = await db.prepare(`SELECT node_id, country, status, tls_ms, total_ms, colo, error,
+      checked_ms, checks, successes FROM node_health`).bind().all();
+    for (const row of results || []) {
+      const node = byId.get(String(row.node_id || ''));
+      if (node && String(row.country || '').toUpperCase() === String(node.country || '').toUpperCase())
+        found.set(nodeHealthKey(node), row);
+    }
+  } catch { return new Map(); }
+  return found;
+}
+
+// One health line for a node card / table cell. Every dynamic value is
+// HTML-escaped here even though the report endpoint validates them, so a
+// hand-edited or legacy row cannot inject markup. `showMs` is off for the
+// order page, which shows status and check time only.
+export function healthLine(row, { showMs = true, counts = false } = {}) {
+  const e = escapeHTML;
+  const checked = Number(row?.checked_ms);
+  if (!row || !Number.isFinite(checked) || checked <= 0 || checked > 8640000000000000) return '<p class="health-line">健康：未检查</p>';
+  const when = e(new Date(checked).toISOString().slice(0, 19).replace('T', ' ') + ' UTC');
+  if (Date.now() - checked > HEALTH_STALE_MS)
+    return '<p class="health-line">健康：已过期 · 最近入口检查 ' + when + '</p>';
+  const status = row.status === 'ok' ? '正常' : row.status === 'fail' ? '异常' : e(row.status || '未检查');
+  const parts = ['健康：' + status];
+  if (showMs && Number.isFinite(Number(row.total_ms)) && row.total_ms !== null) parts.push(e(row.total_ms) + ' ms');
+  if (showMs && Number.isFinite(Number(row.tls_ms)) && row.tls_ms !== null) parts.push('TLS ' + e(row.tls_ms) + ' ms');
+  if (row.colo) parts.push('机房 ' + e(row.colo));
+  if (row.error) parts.push('错误 ' + e(row.error));
+  if (counts) parts.push('成功 ' + e(Number(row.successes ?? 0)) + '/' + e(Number(row.checks ?? 0)));
+  parts.push('最近入口检查 ' + when);
+  return '<p class="health-line">' + parts.join(' · ') + '</p>';
+}
+
+function healthMs(value, field) {
+  if (value === undefined || value === null) return null;
+  if (!Number.isInteger(value) || value < 0 || value > 600000)
+    throw new PublicError('Invalid health report: ' + field, 400);
+  return value;
+}
+
+// POST /health/report. 503 when NODE_HEALTH_SECRET is unset, 401 on a wrong
+// secret, 413 on an oversized body, 400 on anything malformed (unknown
+// fields included, so a report cannot smuggle hosts or credentials into the
+// table), and at most one accepted report per minute (429). Validation runs
+// before the rate-limit hit and before any write, so a rejected report
+// neither writes rows nor spends the minute. Unlike the protective page
+// limits this fails closed: a missing rate_limits/node_health table is a
+// 503 telling the operator to run schema.sql, not an unguarded write.
+async function handleNodeHealthReport(request, db, cfg) {
+  if (!cfg.nodeHealthSecret) throw new PublicError('Node health checks are not configured', 503);
+  const auth = request.headers.get('Authorization') || '';
+  const given = auth.startsWith('Bearer ') ? auth.slice(7) : '';
+  if (!given || !timingSafeEqual(given, cfg.nodeHealthSecret))
+    throw new PublicError('Invalid node health secret', 401);
+  if (Number(request.headers.get('Content-Length') || 0) > HEALTH_REPORT_MAX_BYTES)
+    throw new PublicError('Health report too large', 413);
+  const text = await request.text();
+  if (encoder.encode(text).length > HEALTH_REPORT_MAX_BYTES)
+    throw new PublicError('Health report too large', 413);
+  let body;
+  try { body = JSON.parse(text); } catch { throw new PublicError('Invalid health report JSON', 400); }
+  if (!body || typeof body !== 'object' || Array.isArray(body)
+    || Object.keys(body).some(k => k !== 'nodes')
+    || !Array.isArray(body.nodes) || !body.nodes.length || body.nodes.length > HEALTH_REPORT_MAX_NODES)
+    throw new PublicError('Invalid health report', 400);
+  const ids = await Promise.all(cfg.nodes.map(n => nodeHealthId(cfg.nodeHealthSecret, n)));
+  const known = new Map(ids.map((id, i) => [id, cfg.nodes[i]]));
+  const now = Date.now();
+  const seen = new Set();
+  const rows = body.nodes.map(entry => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)
+      || Object.keys(entry).some(k => !HEALTH_FIELDS.has(k)))
+      throw new PublicError('Invalid health report entry', 400);
+    const node = known.get(String(entry.node_id || ''));
+    if (!node || seen.has(entry.node_id)) throw new PublicError('Unknown or duplicate node in health report', 400);
+    seen.add(entry.node_id);
+    if (entry.status !== 'ok' && entry.status !== 'fail')
+      throw new PublicError('Invalid health report: status', 400);
+    const checked = entry.checked_ms;
+    if (!Number.isInteger(checked) || checked < now - HEALTH_STALE_MS || checked > now + 300000)
+      throw new PublicError('Invalid health report: checked_ms', 400);
+    const colo = String(entry.colo || '');
+    if (colo && !/^[A-Z]{3}$/.test(colo)) throw new PublicError('Invalid health report: colo', 400);
+    const error = String(entry.error || '');
+    // Short error codes only (timeout, ECONNRESET, http-403): no URLs, no
+    // hosts, no UUIDs, and never a configured secret.
+    if (error && (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(error)
+      || /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(error)
+      || [cfg.nodeHealthSecret, cfg.adminPassword, cfg.uuid].some(v => v && error.includes(v))))
+      throw new PublicError('Invalid health report: error', 400);
+    if (entry.status === 'ok' && error) throw new PublicError('Invalid health report: error', 400);
+    return { node_id: entry.node_id, country: String(node.country || '').toUpperCase(),
+      status: entry.status, tls_ms: healthMs(entry.tls_ms, 'tls_ms'),
+      total_ms: healthMs(entry.total_ms, 'total_ms'), colo, error, checked_ms: checked };
+  });
+  try {
+    await checkRateLimit(db, 'health-report', 1, 60000);
+    for (const r of rows) {
+      await db.prepare(`INSERT INTO node_health (node_id, country, status, tls_ms, total_ms, colo, error, checked_ms, checks, successes)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+        ON CONFLICT(node_id) DO UPDATE SET country = excluded.country, status = excluded.status,
+          tls_ms = excluded.tls_ms, total_ms = excluded.total_ms, colo = excluded.colo,
+          error = excluded.error, checked_ms = excluded.checked_ms,
+          checks = node_health.checks + 1, successes = node_health.successes + excluded.successes`)
+        .bind(r.node_id, r.country, r.status, r.tls_ms, r.total_ms, r.colo, r.error, r.checked_ms,
+          r.status === 'ok' ? 1 : 0).first();
+    }
+  } catch (error) { throw storageError(error); }
+  return response(JSON.stringify({ ok: true, updated: rows.length }), 200, 'application/json; charset=utf-8');
+}
+
 // Display name for a node: country-flag base name plus live remaining traffic
 // and expiry date when usage is available (e.g. `美国🇺🇸-1 | 剩99.85G/共100.00G | 2027-12-31`).
 // Traffic is the account's shared quota, not a separate allowance per node.
@@ -810,6 +961,13 @@ async function handleRequest(request, env, ctx) {
     if (ws) return response('Not found', 404);
     return handlePublic(request, env, cfg, url, parts);
   }
+  // Node health report from the external prober (secret in the Authorization
+  // header, never in the URL). Checked before the UUID routes.
+  if (parts[1] === 'health' && parts[2] === 'report' && parts.length === 3) {
+    if (ws) return response('Not found', 404);
+    if (request.method !== 'POST') return response('Method not allowed', 405, undefined, { Allow: 'POST' });
+    return handleNodeHealthReport(request, database(env), cfg);
+  }
   const kind = parts[2] || '';
   // Admin lives under the owner UUID and is checked before the GET/HEAD gate
   // so POST actions are reachable. Any other UUID gets a plain 404.
@@ -866,7 +1024,8 @@ async function handleRequest(request, env, ctx) {
     await recordIpBinding(db, account.uuid, clientIP(request), clientCountry(request));
   }
   const displayNodes = withDisplayNames(directNodes(rcfg, rcfg.nodes), usage);
-  return renderPage(rcfg, usage, url.origin, displayNodes, account.status !== 'active' ? '已停用' : null, account);
+  const health = await getNodeHealth(db, cfg, rcfg.nodes);
+  return renderPage(rcfg, usage, url.origin, displayNodes, account.status !== 'active' ? '已停用' : null, account, health);
 }
 
 // ---- Buyer self-service UUID rotation (POST /<uuid>/rotate) ----
@@ -957,6 +1116,7 @@ function simplePage(title, body, imgSrc = "'none'", cspExtra = '', pageClass = '
     '.admin form{white-space:nowrap}',
     '.admin form button{min-height:38px;margin:3px 4px;padding:7px 10px;font-size:13px}',
     '.admin .muted{color:#d4dfeb}',
+    '.health-line{margin:6px 0 12px;color:#526273;font-size:.9rem}',
     '.admin-warning{background:#fff4e5;border:1px solid #e8a13a;color:#6b3d00;border-radius:12px;padding:14px 16px;margin:14px 0;font-weight:650}',
     '@media(max-width:700px){main{width:calc(100% - 24px);margin:14px auto;padding-bottom:18px}.admin main{margin:14px auto}.admin-head{align-items:flex-start;flex-direction:column;padding:16px}.admin-section{padding:14px}.admin-nav a{padding:8px 11px}.metric-grid{grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}.metric strong{font-size:20px}}',
     '@media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;transition-duration:.01ms!important}}',
@@ -977,7 +1137,7 @@ function adminPage(title, active, body, cfg) {
   const warning = cfg && !cfg.adminPassword
     ? '<p class="admin-warning" role="alert">尚未设置 ADMIN 管理员密码：后台目前只靠 URL 里的站长 UUID 保护。请在 Cloudflare Worker 设置中添加 ADMIN（建议用密钥类型），设置后后台还需要登录密码。</p>'
     : '';
-  const nav = [['users', '用户管理'], ['orders', '订单管理'], ['audit', '审计日志']]
+  const nav = [['users', '用户管理'], ['orders', '订单管理'], ['nodes', '节点健康'], ['audit', '审计日志']]
     .map(([key, label]) => '<a href="' + key + '"' + (key === active ? ' aria-current="page"' : '') + '>' + label + '</a>').join('');
   const shell = '<header class="admin-head"><div><p class="admin-brand">cf-worker-quota</p><p>站长控制台 · ' + escapeHTML(title) + '</p></div><span class="muted">Cloudflare Worker</span></header><nav class="admin-nav" aria-label="管理导航">' + nav + '</nav>' + warning + body;
   return simplePage(title, shell, "'none'", '', 'admin');
@@ -1129,7 +1289,8 @@ async function renderOrderPage(request, cfg, db, url, orderId) {
   const usage = accountUsage(account);
   const rcfg = effectiveConfig(cfg, account);
   const nodes = withDisplayNames(directNodes(rcfg, rcfg.nodes), usage);
-  const nodeLinks = nodes.map(n => `<label>${e(n.name)} · 节点</label><input readonly value="${e(vlessURI(rcfg, url.hostname, n))}">`).join('');
+  const health = await getNodeHealth(db, cfg, rcfg.nodes);
+  const nodeLinks = nodes.map(n => `<label>${e(n.name)} · 节点</label><input readonly value="${e(vlessURI(rcfg, url.hostname, n))}">${healthLine(health.get(nodeHealthKey(n)), { showMs: false })}`).join('');
   return simplePage('订单已开通', head + `<p><strong>已开通：</strong>剩余 ${(usage.remaining / GIB).toFixed(2)}G / 共 ${(usage.total / GIB).toFixed(2)}G · 到期 ${e(new Date(account.expires).toISOString().slice(0, 10))}</p>
   ${nodeLinks || '<p>该国家暂无可用节点，请联系商家。</p>'}</section>`);
 }
@@ -1209,6 +1370,10 @@ async function handleAdmin(request, env, cfg, url, parts) {
     if (request.method === 'POST') return adminOrderAction(request, db, cfg, url);
     return response('Method not allowed', 405, undefined, { Allow: 'GET, POST' });
   }
+  if (sub === 'nodes' && parts.length === 4) {
+    if (request.method === 'GET') return renderAdminNodes(db, cfg);
+    return response('Method not allowed', 405, undefined, { Allow: 'GET' });
+  }
   if (sub === 'audit' && parts.length === 4) {
     if (request.method === 'GET') {
       let rows;
@@ -1259,6 +1424,22 @@ function renderAdminOrders(rows, path, cfg) {
   const pending = rows.filter(r => r.status === 'pending').length;
   const approved = rows.filter(r => r.status === 'active').length;
   return adminPage('订单管理', 'orders', adminMetrics([['订单总数', rows.length], ['待处理', pending], ['已开通', approved]]) + body, cfg);
+}
+
+// All configured nodes with their latest health. Names and countries only:
+// no host or port, so the page adds nothing an attacker could aim at beyond
+// what the configuration already holds. Unconfigured / missing table simply
+// shows 未检查 for every node.
+async function renderAdminNodes(db, cfg) {
+  const e = escapeHTML;
+  const health = await getNodeHealth(db, cfg, cfg.nodes);
+  const rows = cfg.nodes.map(n => ({ node: n, row: health.get(nodeHealthKey(n)) }));
+  const fresh = rows.filter(r => r.row && Date.now() - Number(r.row.checked_ms) <= HEALTH_STALE_MS);
+  const body = `<section class="admin-section"><h2>节点健康</h2><div class="table-wrap" role="region" tabindex="0" aria-label="数据表格，可横向滚动"><table><tr><th>节点</th><th>国家</th><th>健康状态</th></tr>${rows.map(({ node, row }) =>
+    `<tr><td>${e(node.name)}</td><td>${e(countryLabel(node.country))}</td><td>${healthLine(row, { counts: true })}</td></tr>`).join('')}</table></div></section>`;
+  return adminPage('节点健康', 'nodes', adminMetrics([['节点总数', rows.length],
+    ['24 小时内正常', fresh.filter(r => r.row.status === 'ok').length],
+    ['24 小时内异常', fresh.filter(r => r.row.status === 'fail').length]]) + body, cfg);
 }
 
 function renderAdminAudit(rows, cfg) {
@@ -1888,21 +2069,21 @@ export function qrToSVG(text, px = 160) {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${px}" height="${px}" viewBox="0 0 ${total} ${total}" shape-rendering="crispEdges"><rect width="${total}" height="${total}" fill="#fff"/><path d="${path}" fill="#000"/></svg>`;
 }
 
-function renderPage(cfg, usage, origin, displayNodes, statusOverride = null, account = null) {
+function renderPage(cfg, usage, origin, displayNodes, statusOverride = null, account = null, health = null) {
   const nonce = crypto.randomUUID().replaceAll('-', '');
   const e = escapeHTML;
   const status = statusOverride || (usage.expired ? '已到期' : usage.exhausted ? '流量已用尽' : '可用');
   const statusClass = statusOverride || usage.expired || usage.exhausted ? 'status-pill status-pill--warning' : 'status-pill';
   const host = new URL(origin).hostname;
   const nodeFields = (displayNodes || directNodes(cfg, cfg.nodes)).map(n => ({
-    name: n.name, uri: vlessURI(cfg, host, n)
+    name: n.name, uri: vlessURI(cfg, host, n), health: healthLine(health?.get(nodeHealthKey(n)))
   }));
   const copyField = (id, label, value) => '<div class="copy-item"><label for="' + e(id) + '">' + e(label) +
     '</label><div class="copy-row"><input id="' + e(id) + '" readonly spellcheck="false" value="' + e(value) +
     '"><button type="button" data-copy="' + e(id) + '" aria-label="复制' + e(label) + '">复制</button></div></div>';
   const nodesHtml = nodeFields.length ? nodeFields.map((f, i) =>
     '<article class="node-card"><h3>' + e(f.name) + '</h3>' +
-    copyField('nuri-' + i, f.name + ' · 节点', f.uri) + '</article>'
+    copyField('nuri-' + i, f.name + ' · 节点', f.uri) + f.health + '</article>'
   ).join('') : '<p class="helper">该国家暂无可用节点，请联系商家。</p>';
   const html = [
     '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>直接节点</title>',
@@ -1933,6 +2114,7 @@ function renderPage(cfg, usage, origin, displayNodes, statusOverride = null, acc
     '.stat-card--primary{background:#eff6ff;border-color:#bfdbfe}',
     '.usage-progress{display:block;width:100%;height:14px;margin:14px 0 8px;accent-color:#2563eb}',
     '.helper{margin:0;color:#526273;font-size:.86rem}',
+    '.health-line{margin:10px 0 0;color:#526273;font-size:.86rem}',
     '.copy-grid,.node-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}',
     '.subscription-card,.node-card{min-width:0;padding:14px;border:1px solid #e1e8f0;border-radius:14px;background:#fbfdff}',
     '.copy-item label{display:block;margin:0 0 7px;font-size:.9rem;font-weight:650}',

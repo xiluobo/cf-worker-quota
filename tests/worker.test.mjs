@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { nodeIdFor } from '../scripts/probe-nodes.mjs';
 
 const source = await readFile(new URL('../worker.js', import.meta.url), 'utf8');
 const moduleSource = source.replace("await import('cloudflare:sockets')", "await Promise.resolve({ connect: (...args) => globalThis.__connect(...args) })");
@@ -1057,4 +1058,180 @@ test('charging a disabled buyer fails as disabled, not as quota exhausted', asyn
   e.D1.sqlite.prepare('UPDATE users SET status=? WHERE uuid=?').run('active', USER1);
   await mod.charge(e.D1, cfg, 100);
   assert.equal(e.D1.userUsed(USER1), 200, 're-enabling allows charging again');
+});
+
+// ---- Node health checks ----
+const HEALTH_SECRET = 'test-health-secret';
+const HEALTH_NODES = 'entry-sg.example:443#SG,entry-jp.example:443#JP';
+function healthEnv(extra = {}) {
+  return env({ NODES: HEALTH_NODES, NODE_HEALTH_SECRET: HEALTH_SECRET, ...extra });
+}
+async function applySchema(e) {
+  e.D1.sqlite.exec(await readFile(new URL('../schema.sql', import.meta.url), 'utf8'));
+}
+async function healthIds(e) {
+  const cfg = mod.readConfig(e);
+  return Promise.all(cfg.nodes.map(n => mod.nodeHealthId(HEALTH_SECRET, n)));
+}
+function postReport(e, body, secret = HEALTH_SECRET) {
+  return publicRequest(e, '/health/report', { method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(secret ? { Authorization: 'Bearer ' + secret } : {}) },
+    body: typeof body === 'string' ? body : JSON.stringify(body) });
+}
+async function reportBoth(e, checked = Date.now()) {
+  const [sg, jp] = await healthIds(e);
+  return postReport(e, { nodes: [
+    { node_id: sg, status: 'ok', tls_ms: 8765, total_ms: 9876, colo: 'SIN', error: '', checked_ms: checked },
+    { node_id: jp, status: 'fail', tls_ms: null, total_ms: 4000, colo: 'NRT', error: 'jp-down', checked_ms: checked },
+  ] });
+}
+const healthLines = html => [...html.matchAll(/<p class="health-line">[^<]*(?:&[^;]+;[^<]*)*<\/p>/g)].map(m => m[0]);
+
+test('health report: 503 unconfigured, 401 wrong secret, malformed/oversized rejected, then stored without sensitive fields', async () => {
+  assert.equal((await postReport(env({ NODES: HEALTH_NODES }), { nodes: [] })).status, 503,
+    'no NODE_HEALTH_SECRET, no endpoint');
+  const e = healthEnv({ ADMIN: 'admin-pw-test' });
+  await applySchema(e);
+  assert.deepEqual(e.D1.sqlite.prepare('PRAGMA table_info(node_health)').all().map(c => c.name),
+    ['node_id', 'country', 'status', 'tls_ms', 'total_ms', 'colo', 'error', 'checked_ms', 'checks', 'successes'],
+    'the table has exactly the ten health columns');
+  const [sg, jp] = await healthIds(e);
+  const cfg = mod.readConfig(e);
+  assert.equal(nodeIdFor(HEALTH_SECRET, cfg.nodes[0]), sg, 'prober and Worker hash node ids identically');
+  assert.equal((await postReport(e, { nodes: [] }, '')).status, 401);
+  assert.equal((await postReport(e, { nodes: [] }, 'wrong-secret')).status, 401);
+  assert.equal((await publicRequest(e, '/health/report')).status, 405);
+  const good = { node_id: sg, status: 'ok', tls_ms: 40, total_ms: 90, colo: 'SIN', error: '', checked_ms: Date.now() };
+  const bad = [
+    'not json',
+    { nodes: [] },
+    { nodes: [good], host: 'entry-sg.example' },
+    { nodes: [{ ...good, host: 'entry-sg.example' }] },
+    { nodes: [{ ...good, node_id: '0'.repeat(64) }] },
+    { nodes: [good, good] },
+    { nodes: [{ ...good, status: 'great' }] },
+    { nodes: [{ ...good, colo: 'Singapore' }] },
+    { nodes: [{ ...good, status: 'fail', error: 'vless://leak' }] },
+    { nodes: [{ ...good, status: 'fail', error: UUID }] },
+    { nodes: [{ ...good, status: 'fail', error: HEALTH_SECRET }] },
+    { nodes: [{ ...good, checked_ms: Date.now() - 2 * 86400000 }] },
+    { nodes: [{ ...good, total_ms: -1 }] },
+  ];
+  for (const body of bad) assert.equal((await postReport(e, body)).status, 400, JSON.stringify(body).slice(0, 80));
+  assert.equal((await postReport(e, 'x'.repeat(262145))).status, 413, 'oversized body');
+  assert.equal(e.D1.sqlite.prepare('SELECT COUNT(*) AS n FROM node_health').get().n, 0,
+    'rejected reports write nothing and spend no rate-limit budget');
+  const res = await reportBoth(e);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true, updated: 2 });
+  const rows = e.D1.sqlite.prepare('SELECT * FROM node_health ORDER BY country').all();
+  assert.deepEqual(rows.map(r => [r.country, r.status, r.colo, r.checks, r.successes]),
+    [['JP', 'fail', 'NRT', 1, 0], ['SG', 'ok', 'SIN', 1, 1]],
+    'country comes from the Worker configuration');
+  const stored = JSON.stringify(rows);
+  for (const leaked of ['entry-sg.example', 'entry-jp.example', 'vless://', UUID, 'admin-pw-test', HEALTH_SECRET])
+    assert.ok(!stored.includes(leaked), leaked);
+  assert.equal((await reportBoth(e)).status, 429, 'a rapid repeat report is rate-limited');
+  assert.equal(e.D1.sqlite.prepare('SELECT MAX(checks) AS n FROM node_health').get().n, 1,
+    'the rate-limited report wrote nothing');
+  // A later report (window passed) accumulates checks/successes in place.
+  e.D1.sqlite.prepare("UPDATE rate_limits SET window_start = window_start - 61000 WHERE key = 'health-report'").run();
+  assert.equal((await postReport(e, { nodes: [{ ...good, checked_ms: Date.now() }] })).status, 200);
+  const sgRow = e.D1.sqlite.prepare('SELECT * FROM node_health WHERE node_id = ?').get(sg);
+  assert.deepEqual([sgRow.checks, sgRow.successes, sgRow.total_ms], [2, 2, 90]);
+  assert.ok(jp !== sg);
+});
+
+test('admin node health: logged-in admin sees every node without hosts, unauthenticated sees none', async () => {
+  const e = healthEnv({ ADMIN: 's3cret' });
+  await applySchema(e);
+  assert.equal((await reportBoth(e)).status, 200);
+  const anon = await request(e, '/admin/nodes');
+  assert.equal(anon.status, 303);
+  assert.equal(anon.headers.get('Location'), '/' + UUID + '/admin/login');
+  assert.ok(!(await anon.text()).includes('SIN'), 'no health data before login');
+  assert.equal((await worker.fetch(new Request('https://worker.example/' + USER1 + '/admin/nodes'), e, context())).status, 404,
+    'a buyer UUID has no admin');
+  const login = await request(e, '/admin/login', formPost({ password: 's3cret' }));
+  const session = login.headers.get('Set-Cookie').match(/admin_session=([^;]+)/)[1];
+  const res = await request(e, '/admin/nodes', { headers: { Cookie: 'admin_session=' + session } });
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  for (const shown of ['新加坡', '日本', '健康：正常', '健康：异常', 'SIN', 'NRT', 'jp-down', '成功 1/1', '成功 0/1', '最近入口检查'])
+    assert.ok(html.includes(shown), shown);
+  for (const leaked of ['entry-sg.example', 'entry-jp.example', HEALTH_SECRET])
+    assert.ok(!html.includes(leaked), leaked);
+});
+
+test('buyer status page: own country only, missing table degrades, stale expires, values escaped, nonce CSP', async () => {
+  const e = healthEnv();
+  addUser(e, USER1, { country: 'SG' });
+  const buyer = () => worker.fetch(new Request('https://worker.example/' + USER1), e, context());
+  // No node_health table yet (schema.sql not applied): still 200, 未检查.
+  let res = await buyer();
+  assert.equal(res.status, 200, 'a missing health table never breaks the customer page');
+  assert.ok((await res.text()).includes('健康：未检查'));
+  await applySchema(e);
+  assert.equal((await reportBoth(e)).status, 200);
+  res = await buyer();
+  assert.equal(res.status, 200);
+  const csp = res.headers.get('Content-Security-Policy');
+  assert.match(csp, /default-src 'none'/);
+  assert.match(csp, /style-src 'nonce-[0-9a-f]+'/);
+  assert.match(csp, /script-src 'nonce-[0-9a-f]+'/);
+  assert.match(csp, /frame-ancestors 'none'/);
+  let html = await res.text();
+  assert.ok(html.includes('健康：正常') && html.includes('SIN') && html.includes('9876 ms'));
+  for (const leaked of ['日本', 'NRT', 'jp-down', '订单管理', '审计日志', '节点健康</a>', HEALTH_SECRET])
+    assert.ok(!html.includes(leaked), leaked + ' must not reach an SG buyer');
+  // The direct node link itself necessarily carries the entry host; the
+  // health line must not add it (or any other host) again.
+  assert.ok(healthLines(html).every(line => !line.includes('example')), healthLines(html).join(' '));
+  e.D1.sqlite.prepare('UPDATE node_health SET checked_ms = ?').run(Date.now() - 25 * 3600000);
+  html = await (await buyer()).text();
+  assert.ok(html.includes('健康：已过期'), 'a record older than 24 h is expired, not current');
+  assert.ok(!healthLines(html).join(' ').includes('正常'));
+  // Defense in depth: even a hand-edited row cannot inject markup.
+  e.D1.sqlite.prepare("UPDATE node_health SET status = 'fail', colo = ?, error = ?, checked_ms = ? WHERE country = 'SG'")
+    .run('<img src=x onerror=alert(1)>', '<img src=x onerror=alert(1)>', Date.now());
+  html = await (await buyer()).text();
+  assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;'));
+  assert.ok(!html.includes('<img src=x'));
+});
+
+test('paid order page: missing health table degrades; a record shows status and time, no milliseconds', async () => {
+  const e = healthEnv();
+  addUser(e, USER1, { country: 'SG' });
+  e.D1.sqlite.prepare(`INSERT INTO orders(id,plan_label,traffic_gb,days,price_cny,amount_cny,country,status,buyer_txn,created_ms,activated_ms,uuid)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run('ORD-HEALTH', '日卡', 10, 1, 3, 3, 'SG', 'active', '', Date.now(), Date.now(), USER1);
+  let res = await publicRequest(e, '/order/ORD-HEALTH');
+  assert.equal(res.status, 200, 'a missing health table never breaks the order page');
+  assert.ok((await res.text()).includes('健康：未检查'));
+  await applySchema(e);
+  const checked = Date.now();
+  assert.equal((await reportBoth(e, checked)).status, 200);
+  res = await publicRequest(e, '/order/ORD-HEALTH');
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  assert.ok(html.includes('健康：正常'));
+  assert.ok(html.includes('最近入口检查 ' + new Date(checked).toISOString().slice(0, 19).replace('T', ' ') + ' UTC'));
+  for (const leaked of ['9876', '8765', ' ms', 'NRT', 'jp-down', '日本'])
+    assert.ok(!html.includes(leaked), leaked);
+});
+
+test('health checks enabled: old subscription paths stay 410, usage and status stay 200', async () => {
+  const e = healthEnv();
+  await applySchema(e);
+  assert.equal((await reportBoth(e)).status, 200);
+  for (const kind of ['ty', 'pty', 'cl', 'pcl', 'sb', 'psb', 'n1', 'n13', 'qr/ty', 'qr/pty', 'qr/cl', 'qr/pcl', 'qr/sb', 'qr/psb', 'qr/n1', 'qr/n13']) {
+    const res = await request(e, '/' + kind);
+    assert.equal(res.status, 410, kind);
+    assert.equal(await res.text(), 'Subscription links disabled', kind);
+    assert.equal(res.headers.get('Cache-Control'), 'no-store', kind);
+  }
+  assert.equal((await request(e, '/usage')).status, 200);
+  const page = await request(e);
+  assert.equal(page.status, 200);
+  assert.ok((await page.text()).includes('健康：正常'), 'the owner status page shows health too');
 });
