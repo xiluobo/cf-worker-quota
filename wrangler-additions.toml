@@ -1,0 +1,9 @@
+# 追加到 wrangler.toml：每天 03:00 UTC 清理旧数据，并把超时未处理的待付款订单标记为 expired
+[triggers]
+crons = ["0 3 * * *"]
+
+# 可选环境变量（在 Cloudflare 后台设置，密钥类建议用 Secret）：
+# IDLE_TIMEOUT_SEC   空闲超时秒数，默认 120（30–3600）
+# MAX_CONNECTIONS    单账号并发连接上限，默认 64；0 = 不限制且不写 D1
+# ORDER_EXPIRE_DAYS  待付款订单自动过期天数，默认 3
+# TG_BOT_TOKEN / TG_CHAT_ID  新订单 Telegram 通知（两个都设置才启用）
