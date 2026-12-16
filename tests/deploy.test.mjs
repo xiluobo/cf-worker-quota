@@ -18,7 +18,9 @@ test('production deploy is manual-only and uses the configured credential names'
   assert.match(yml, /if: inputs\.mode == 'deploy'/);
   assert.ok(yml.includes('secrets.CLOUDFLARE_API_TOKEN'));
   assert.ok(yml.includes('vars.CLOUDFLARE_ACCOUNT_ID'));
-  assert.ok(yml.includes('cf-worker-quota.08089.workers.dev'));
+  assert.match(yml, /workers\/subdomain/);
+  assert.match(yml, /cf-worker-quota\.\$\{process\.env\.WORKERS_SUBDOMAIN\}\.workers\.dev/);
+  assert.match(yml, /inputs\.mode == 'deploy' \|\| inputs\.mode == 'smoke'/);
 });
 
 test('bootstrap config uses the provided D1 database without existing settings', () => {

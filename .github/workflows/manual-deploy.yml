@@ -9,6 +9,7 @@ on:
         options:
           - validate
           - deploy
+          - smoke
         default: validate
 
 permissions:
@@ -47,6 +48,22 @@ jobs:
             echo "Missing CLOUDFLARE_API_TOKEN repository secret."
             exit 1
           fi
+      - name: Read the account workers.dev subdomain
+        run: |
+          node --input-type=module - <<'JS'
+          import { appendFile } from 'node:fs/promises';
+          const response = await fetch(`https://api.cloudflare.com/client/v4/accounts/${process.env.CLOUDFLARE_ACCOUNT_ID}/workers/subdomain`, {
+            headers: { Authorization: `Bearer ${process.env.CLOUDFLARE_API_TOKEN}` },
+            signal: AbortSignal.timeout(20000)
+          });
+          console.log(`workers.dev subdomain API status: ${response.status}`);
+          if (!response.ok) throw new Error('Cannot read the account workers.dev subdomain.');
+          const body = await response.json();
+          const subdomain = body.result?.subdomain;
+          if (!body.success || !/^[a-z0-9-]+$/i.test(subdomain || '')) throw new Error('Cloudflare did not return a valid workers.dev subdomain.');
+          console.log(`Account workers.dev subdomain: ${subdomain}`);
+          await appendFile(process.env.GITHUB_ENV, `WORKERS_SUBDOMAIN=${subdomain}\n`);
+          JS
       - name: Identify existing Worker script names (read-only)
         run: |
           node --input-type=module - <<'JS'
@@ -101,12 +118,12 @@ jobs:
         if: inputs.mode == 'deploy'
         run: npx --yes wrangler@4.173.1 deploy --config .deploy/wrangler.jsonc --keep-vars
       - name: Smoke-test production host and workers.dev host
-        if: inputs.mode == 'deploy'
+        if: inputs.mode == 'deploy' || inputs.mode == 'smoke'
         run: |
           node --input-type=module - <<'JS'
           const bases = [
             "https://aa.xiluobo.eu.org",
-            "https://cf-worker-quota.08089.workers.dev"
+            `https://cf-worker-quota.${process.env.WORKERS_SUBDOMAIN}.workers.dev`
           ];
           const checks = [
             ["/", (r) => r.status === 302 && r.headers.get("location") === "/buy"],
@@ -124,7 +141,7 @@ jobs:
                 if (!expect(response)) failed = true;
                 await response.body?.cancel();
               } catch (error) {
-                console.log(`${base}${path}: request failed (${error.name})`);
+              console.log(`${base}${path}: request failed (${error.name}: ${error.message}; cause=${error.cause?.code || "n/a"})`);
                 failed = true;
               }
             }
