@@ -1846,12 +1846,16 @@ function openTunnel(request, cfg, db, ctx) {
     if (stopped) return;
     const isBlob = typeof Blob !== "undefined" && data instanceof Blob;
     if (!isBlob && !(data instanceof ArrayBuffer) && !ArrayBuffer.isView(data)) return stop(1003, "Binary frames required");
-    const size = isBlob ? data.size : data.byteLength;
+    const size = "byteLength" in data ? data.byteLength : data.size;
     if (!Number.isSafeInteger(size) || size < 0) return stop(1003, "Binary frames required");
     if (pending + size > MAX_QUEUE) return stop(1009, "Receive queue limit exceeded");
     pending += size;
     const immediate = isBlob ? null : toBytes(data);
-    chain = chain.then(async () => consume(immediate || new Uint8Array(await data.arrayBuffer()))).catch(fail).finally(() => {
+    chain = chain.then(async () => {
+      if (immediate) return consume(immediate);
+      if (typeof Blob !== "undefined" && data instanceof Blob) return consume(new Uint8Array(await data.arrayBuffer()));
+      throw new TypeError("Binary frame could not be decoded");
+    }).catch(fail).finally(() => {
       pending -= size;
     });
     keep(chain);
