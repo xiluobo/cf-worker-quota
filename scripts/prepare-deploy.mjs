@@ -5,7 +5,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-export const WORKER_NAME = 'cf-zjjd';
+export const WORKER_NAME = 'cf-worker-quota';
 export const DEPLOY_ENTRY = '../worker.js';
 // Production hostname routing. aa.xiluobo.eu.org has a proxied placeholder
 // AAAA record (100::), so it only reaches this Worker through an explicit
@@ -48,7 +48,7 @@ export function buildConfig(settings, account) {
     throw new Error('Configure the original UUID in the Worker environment before deployment.');
   }
   return {
-    name: WORKER_NAME, main: DEPLOY_ENTRY, account_id: account,
+    name: WORKER_NAME, main: DEPLOY_ENTRY, account_id: account, workers_dev: true,
     compatibility_date: '2026-09-30', keep_vars: true, observability: { enabled: true },
     vars: buildNodeVars(),
     assets: { directory: '../static', binding: 'ASSETS', run_worker_first: true },
@@ -71,7 +71,7 @@ export function buildBootstrapConfig(account, databaseId) {
     throw new Error('D1_DATABASE_ID is not a valid D1 database ID.');
   }
   return {
-    name: WORKER_NAME, main: DEPLOY_ENTRY, account_id: account,
+    name: WORKER_NAME, main: DEPLOY_ENTRY, account_id: account, workers_dev: true,
     compatibility_date: '2026-09-30', keep_vars: true, observability: { enabled: true },
     vars: buildNodeVars(),
     assets: { directory: '../static', binding: 'ASSETS', run_worker_first: true },

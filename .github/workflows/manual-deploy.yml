@@ -1,7 +1,15 @@
-name: One-time manual deploy cf-zjjd
+name: Manual production deploy cf-worker-quota
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Validate only, or apply the schema and deploy to production
+        type: choice
+        options:
+          - validate
+          - deploy
+        default: validate
 
 permissions:
   contents: read
@@ -87,6 +95,39 @@ jobs:
       - name: Validate the exact production bundle
         run: npx --yes wrangler@4.173.1 deploy --config .deploy/wrangler.jsonc --dry-run
       - name: Apply idempotent D1 schema (CREATE IF NOT EXISTS only)
+        if: inputs.mode == 'deploy'
         run: npx --yes wrangler@4.173.1 d1 execute D1 --config .deploy/wrangler.jsonc --remote --file schema.sql
       - name: Deploy to the existing production Worker, preserving dashboard variables
+        if: inputs.mode == 'deploy'
         run: npx --yes wrangler@4.173.1 deploy --config .deploy/wrangler.jsonc --keep-vars
+      - name: Smoke-test production host and workers.dev host
+        if: inputs.mode == 'deploy'
+        run: |
+          node --input-type=module - <<'JS'
+          const bases = [
+            "https://aa.xiluobo.eu.org",
+            "https://cf-worker-quota.08089.workers.dev"
+          ];
+          const checks = [
+            ["/", (r) => r.status === 302 && r.headers.get("location") === "/buy"],
+            ["/buy", (r) => r.status === 200],
+            ["/payment-qr/alipay.jpg", (r) => r.status === 200 && r.headers.get("content-type")?.startsWith("image/")],
+            ["/payment-qr/wechat.jpg", (r) => r.status === 200 && r.headers.get("content-type")?.startsWith("image/")]
+          ];
+          let failed = false;
+          for (const base of bases) {
+            for (const [path, expect] of checks) {
+              let response;
+              try {
+                response = await fetch(`${base}${path}`, { redirect: "manual", signal: AbortSignal.timeout(15000) });
+                console.log(`${base}${path}: HTTP ${response.status}, CF-Ray ${response.headers.get("cf-ray") || "n/a"}`);
+                if (!expect(response)) failed = true;
+                await response.body?.cancel();
+              } catch (error) {
+                console.log(`${base}${path}: request failed (${error.name})`);
+                failed = true;
+              }
+            }
+          }
+          if (failed) process.exit(1);
+          JS

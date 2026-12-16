@@ -28,7 +28,7 @@ A Cloudflare Worker VLESS-over-WebSocket proxy with **strict D1-based traffic qu
 
 ### First deploy
 
-If the `cf-zjjd` Worker does not exist yet, the deploy script cannot read existing settings and fails with a message saying what is missing. Either:
+If the `cf-worker-quota` Worker does not exist yet, the deploy script cannot read existing settings and fails with a message saying what is missing. Either:
 
 1. Create the Worker manually in the console first — bind a D1 database (binding name `D1`) and set the `UUID` variable — then run the workflow, which reuses the existing bindings; or
 2. Add an Actions variable `D1_DATABASE_ID` (the D1 database ID) and the workflow generates a first-deploy config from it. After the first deploy, add the `UUID` variable in the Worker console or the Worker cannot serve traffic.
@@ -119,7 +119,7 @@ Setup (order matters):
 
 1. The deploy workflow runs `schema.sql` idempotently on every deploy, and `nodes/**` changes now trigger it too, keeping prober lists in step with the deployed `NODES`.
 2. The repository owner personally creates the `NODE_HEALTH_SECRET` Actions secret under **Settings → Secrets and variables → Actions → New repository secret**: a long random value used nowhere else. Never commit it or paste it into chat or a URL.
-3. Manually run **Probe nodes (GitHub vantage)** once in Actions: it syncs that secret to Worker `cf-zjjd` (only when missing, or on a manual `sync_secret` rotation — not hourly, to avoid churning Worker versions), then probes as `github`. Hourly at :07 after that.
+3. Manually run **Probe nodes (GitHub vantage)** once in Actions: it syncs that secret to Worker `cf-worker-quota` (only when missing, or on a manual `sync_secret` rotation — not hourly, to avoid churning Worker versions), then probes as `github`. Hourly at :07 after that.
 4. Home Windows machine (Node.js 24+, git, always on, user logged in): clone this repo and run `powershell -ExecutionPolicy Bypass -File scripts\probe-home-setup.ps1`, entering the **same** secret at the hidden prompt. It is stored DPAPI-encrypted for the current user, a Task Scheduler job runs hourly at :37, and a first probe runs immediately. Each run does `git pull --ff-only` first and skips probing if that fails. Logs (timestamps and counts only) live in `%LOCALAPPDATA%\cf-worker-quota\probe-home.log`.
 
 Verify on `/UUID/admin/nodes` (both sources per node); buyer pages show only their country, home first; the order page shows no milliseconds. Older than 24 h is 已过期; a missing table or D1 failure is 未检查.

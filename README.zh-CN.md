@@ -14,7 +14,7 @@
 
 ## 首次部署
 
-如果 `cf-zjjd` 这个 Worker 还不存在（例如新账号或刚删掉重建），部署脚本读不到现有设置时会直接报错并告诉你缺什么。两种办法：
+如果 `cf-worker-quota` 这个 Worker 还不存在（例如新账号或刚删掉重建），部署脚本读不到现有设置时会直接报错并告诉你缺什么。两种办法：
 
 1. 先在控制台手动建好 Worker：绑定一个 D1 数据库（绑定名 `D1`）、设置 `UUID` 变量，再跑工作流，脚本会沿用已有绑定。
 2. 或者在仓库 Actions variables 里加一个 `D1_DATABASE_ID`（填 D1 数据库的 ID），工作流会用它生成首 deploy 配置；首 deploy 成功后，务必在 Worker 控制台补上 `UUID` 变量，否则无法提供服务。
@@ -112,7 +112,7 @@
 
 1. 部署工作流每次部署都会幂等执行 `schema.sql`；`nodes/**` 变更也会触发部署，保证探测列表与线上 `NODES` 一致。
 2. 仓库所有者本人在 GitHub 仓库 **Settings → Secrets and variables → Actions → New repository secret** 新建 `NODE_HEALTH_SECRET`，填一串只用于此处的够长随机值。不要提交到仓库，也不要发到聊天或 URL 里。
-3. 在 Actions 里手动运行一次 **Probe nodes (GitHub vantage)**：它会把该 secret 同步为 Worker `cf-zjjd` 的 secret（仅在缺失时，或手动勾选 `sync_secret` 轮换时；不会每小时重写以免刷 Worker 版本），然后以 `github` 来源探测上报。之后每小时 :07 自动运行。
+3. 在 Actions 里手动运行一次 **Probe nodes (GitHub vantage)**：它会把该 secret 同步为 Worker `cf-worker-quota` 的 secret（仅在缺失时，或手动勾选 `sync_secret` 轮换时；不会每小时重写以免刷 Worker 版本），然后以 `github` 来源探测上报。之后每小时 :07 自动运行。
 4. 家里 Windows 机器（需 Node.js 24+、git、常开并保持该用户登录）：克隆本仓库后运行 `powershell -ExecutionPolicy Bypass -File scripts\probe-home-setup.ps1`，按隐藏输入填**同一个** `NODE_HEALTH_SECRET`。它以 DPAPI（当前用户）加密保存，注册每小时 :37 的计划任务并立即试跑一次；每次运行先 `git pull --ff-only`，失败就不探测，避免用过期节点列表。日志在 `%LOCALAPPDATA%\cf-worker-quota\probe-home.log`，只有时间和计数摘要。
 
 验证：`/UUID/admin/nodes` 应同时看到“健康（家里）”和“健康（GitHub）”；买家状态页只显示所购国家、家里在前；订单页不显示毫秒。记录超过 24 小时显示“已过期”，表不存在或 D1 读取失败显示“未检查”。
@@ -128,7 +128,7 @@
   - `D1 binding required ...` → 绑定名为 `D1` 的 D1 数据库；
   - `A D1 table is missing; run schema.sql ...` → 在该数据库控制台执行 `schema.sql`；
   - `Invalid EXPIRE_DATE` / `Invalid TOTAL_TRAFFIC` 等 → 修正对应变量。
-- 未预期的错误会以 JSON（含 stack，不含 UUID）写入 Workers Logs；部署脚本已开启 `observability`。也可用 `npx wrangler tail cf-zjjd` 实时查看。
+- 未预期的错误会以 JSON（含 stack，不含 UUID）写入 Workers Logs；部署脚本已开启 `observability`。也可用 `npx wrangler tail cf-worker-quota` 实时查看。
 - 如果仍看到 1101：说明访问的不是本仓库最新部署（例如控制台手动粘贴的旧代码、另一个账号下的同名 Worker，或自定义域名路由指向了别的 Worker）。工作流在 `CLOUDFLARE_ACCOUNT_ID` 缺失或不是 32 位账号 ID 时会直接失败，不再回退到写死的账号，避免把新代码部署到别的账号、而你访问的 Worker 仍是旧代码。
 - 兼容性日期 ≥ 2026-03-17 时，Workers 默认把 WebSocket 二进制帧作为 `Blob` 交付；本 Worker 已在 `accept()` 前设置 `binaryType = 'arraybuffer'` 并兼容 `Blob`，否则代理连接会被立即以 1003 关闭。
 

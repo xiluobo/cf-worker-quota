@@ -7,26 +7,25 @@ test('deployment entry is the tested quota worker', () => {
   assert.equal(DEPLOY_ENTRY, '../worker.js');
   // The production Worker was renamed; deploying under the old name would
   // create a second Worker and could steal the production route.
-  assert.equal(WORKER_NAME, 'cf-zjjd');
+  assert.equal(WORKER_NAME, 'cf-worker-quota');
 });
 
-test('deploy workflow only runs on code paths, never on docs-only changes', async () => {
-  const yml = await readFile(new URL('../.github/workflows/deploy.yml', import.meta.url), 'utf8');
-  for (const path of ['worker.js', 'static/**', 'tests/**', 'schema.sql', 'package.json', 'package-lock.json', 'tsconfig.json', 'scripts/**', '.github/workflows/**', 'nodes/**']) {
-    assert.ok(yml.includes(`- '${path}'`), `workflow triggers on ${path}`);
-  }
-  // Only the paths: block matters; the comment above it names the docs paths
-  // it deliberately excludes, so scope the check to that block.
-  const block = yml.slice(yml.indexOf('paths:'), yml.indexOf('workflow_dispatch:'));
-  for (const doc of ['README', 'LICENSE', 'reference/', 'DESKTOP-VERSION']) {
-    assert.ok(!block.includes(doc), `docs path ${doc} must not trigger a deploy`);
-  }
+test('production deploy is manual-only and uses the configured credential names', async () => {
+  const yml = await readFile(new URL('../.github/workflows/manual-deploy.yml', import.meta.url), 'utf8');
+  assert.match(yml, /workflow_dispatch:/);
+  assert.doesNotMatch(yml, /^\s+push:/m);
+  assert.match(yml, /default: validate/);
+  assert.match(yml, /if: inputs\.mode == 'deploy'/);
+  assert.ok(yml.includes('secrets.CLOUDFLARE_API_TOKEN'));
+  assert.ok(yml.includes('vars.CLOUDFLARE_ACCOUNT_ID'));
+  assert.ok(yml.includes('cf-worker-quota.08089.workers.dev'));
 });
 
 test('bootstrap config uses the provided D1 database without existing settings', () => {
   const config = buildBootstrapConfig('account', '11111111-1111-1111-1111-111111111111');
-  assert.equal(config.name, 'cf-zjjd');
+  assert.equal(config.name, 'cf-worker-quota');
   assert.equal(config.main, '../worker.js');
+  assert.equal(config.workers_dev, true);
   assert.deepEqual(config.d1_databases, [{ binding: 'D1', database_id: '11111111-1111-1111-1111-111111111111' }]);
   assert.deepEqual(config.assets, { directory: '../static', binding: 'ASSETS', run_worker_first: true });
   assert.equal(config.vars.NODES.split(',').length, 75);
@@ -45,6 +44,7 @@ test('deployment preserves database IDs and never writes credentials into config
   ]};
   const config = buildConfig(settings, 'account');
   assert.equal(config.keep_vars,true);
+  assert.equal(config.workers_dev, true);
   assert.equal(config.observability.enabled, true);
   assert.deepEqual(config.assets, { directory: '../static', binding: 'ASSETS', run_worker_first: true });
   assert.equal(buildBootstrapConfig('account', '11111111-1111-1111-1111-111111111111').observability.enabled, true);
@@ -67,7 +67,7 @@ test('regular deploy config always carries the production route', () => {
     {type:'secret_text',name:'UUID'}
   ]};
   const config = buildConfig(settings, 'account');
-  assert.equal(config.name, 'cf-zjjd');
+  assert.equal(config.name, 'cf-worker-quota');
   assert.deepEqual(config.routes, [{ pattern: 'aa.xiluobo.eu.org/*', zone_name: 'xiluobo.eu.org' }]);
   assert.deepEqual(config.routes, DEPLOY_ROUTES);
   // First-deploy bootstrap may run before the zone/DNS exist, so it stays

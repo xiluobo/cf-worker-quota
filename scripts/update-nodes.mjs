@@ -15,7 +15,7 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
-export const WORKER_NAME = 'cf-zjjd';
+export const WORKER_NAME = 'cf-worker-quota';
 // Cloudflare allows roughly 5 KB per plain-text variable. Stay well below
 // both 5,000 and 5,120 bytes, measured after UTF-8 encoding and including
 // the commas that join entries within a shard.

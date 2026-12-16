@@ -54,7 +54,7 @@ function settingsApi(initial, afterPatch = bindings => bindings) {
 }
 
 test('node updates target the renamed production Worker', () => {
-  assert.equal(WORKER_NAME, 'cf-zjjd');
+  assert.equal(WORKER_NAME, 'cf-worker-quota');
 });
 
 test('repository library is valid', async () => {
@@ -182,7 +182,7 @@ test('read-back catches a wrong shard and a surviving stale shard', async () => 
 });
 
 test('workflow is manual, reuses existing credentials, and does not speed-test', async () => {
-  const yml = await readFile(new URL('../.github/workflows/replace-ips.yml', import.meta.url), 'utf8');
+  const yml = await readFile(new URL('../.github/workflows/manual-deploy.yml', import.meta.url), 'utf8');
   assert.match(yml, /workflow_dispatch:/);
   assert.doesNotMatch(yml, /schedule:|push:/);
   assert.ok(yml.includes('secrets.CLOUDFLARE_API_TOKEN'));
