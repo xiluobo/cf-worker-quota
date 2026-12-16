@@ -39,6 +39,19 @@ jobs:
             echo "Missing CLOUDFLARE_API_TOKEN repository secret."
             exit 1
           fi
+      - name: Identify existing Worker script names (read-only)
+        run: |
+          node --input-type=module - <<'JS'
+          const response = await fetch(`https://api.cloudflare.com/client/v4/accounts/${process.env.CLOUDFLARE_ACCOUNT_ID}/workers/scripts`, {
+            headers: { Authorization: `Bearer ${process.env.CLOUDFLARE_API_TOKEN}` },
+            signal: AbortSignal.timeout(20000)
+          });
+          console.log(`Worker list API status: ${response.status}`);
+          if (!response.ok) process.exit(0);
+          const body = await response.json();
+          const names = Array.isArray(body.result) ? body.result.map((script) => script.id) : [];
+          console.log(`Worker script names: ${JSON.stringify(names)}`);
+          JS
       - name: Prepare production config from the existing Worker settings
         run: node scripts/prepare-deploy.mjs
       - name: Validate the exact production bundle
