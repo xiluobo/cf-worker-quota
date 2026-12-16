@@ -64,6 +64,23 @@ jobs:
           console.log(`Account workers.dev subdomain: ${subdomain}`);
           await appendFile(process.env.GITHUB_ENV, `WORKERS_SUBDOMAIN=${subdomain}\n`);
           JS
+      - name: Read aa DNS record metadata (read-only)
+        if: inputs.mode == 'deploy' || inputs.mode == 'smoke'
+        run: |
+          node --input-type=module - <<'JS'
+          const headers = { Authorization: `Bearer ${process.env.CLOUDFLARE_API_TOKEN}` };
+          const zonesResponse = await fetch('https://api.cloudflare.com/client/v4/zones?name=xiluobo.eu.org', { headers, signal: AbortSignal.timeout(20000) });
+          console.log(`zone lookup API status: ${zonesResponse.status}`);
+          if (!zonesResponse.ok) throw new Error('Cannot inspect the aa DNS zone.');
+          const zones = await zonesResponse.json();
+          const zone = zones.result?.[0];
+          if (!zone?.id) throw new Error('Zone xiluobo.eu.org was not found.');
+          const recordsResponse = await fetch(`https://api.cloudflare.com/client/v4/zones/${zone.id}/dns_records?name=aa.xiluobo.eu.org`, { headers, signal: AbortSignal.timeout(20000) });
+          console.log(`aa DNS records API status: ${recordsResponse.status}`);
+          if (!recordsResponse.ok) throw new Error('Cannot read aa DNS records.');
+          const records = await recordsResponse.json();
+          console.log(`aa DNS records: ${JSON.stringify((records.result || []).map(({type,name,content,proxied}) => ({type,name,content,proxied})))}`);
+          JS
       - name: Identify existing Worker script names (read-only)
         run: |
           node --input-type=module - <<'JS'
@@ -138,7 +155,11 @@ jobs:
               try {
                 response = await fetch(`${base}${path}`, { redirect: "manual", signal: AbortSignal.timeout(15000) });
                 console.log(`${base}${path}: HTTP ${response.status}, CF-Ray ${response.headers.get("cf-ray") || "n/a"}`);
-                if (!expect(response)) failed = true;
+                if (!expect(response)) {
+                  const body = await response.clone().text();
+                  console.log(`${base}${path}: response preview ${body.slice(0, 240).replace(/\s+/g, " ")}`);
+                  failed = true;
+                }
                 await response.body?.cancel();
               } catch (error) {
               console.log(`${base}${path}: request failed (${error.name}: ${error.message}; cause=${error.cause?.code || "n/a"})`);
