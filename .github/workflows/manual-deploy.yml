@@ -88,7 +88,7 @@ jobs:
         if: inputs.mode == 'smoke'
         run: |
           set +e
-          npx --yes wrangler@4.173.1 tail cf-worker-quota --format json --sampling-rate 100 --status error >/tmp/cf-worker-tail.jsonl 2>&1 &
+          npx --yes wrangler@4.173.1 tail cf-worker-quota --format json --sampling-rate 1 --status error >/tmp/cf-worker-tail.jsonl 2>&1 &
           tail_pid=$!
           sleep 6
           node --input-type=module - <<'JS'
