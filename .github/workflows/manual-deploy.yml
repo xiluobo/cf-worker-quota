@@ -77,10 +77,34 @@ jobs:
           if (!zone?.id) throw new Error('Zone xiluobo.eu.org was not found.');
           const recordsResponse = await fetch(`https://api.cloudflare.com/client/v4/zones/${zone.id}/dns_records?name=aa.xiluobo.eu.org`, { headers, signal: AbortSignal.timeout(20000) });
           console.log(`aa DNS records API status: ${recordsResponse.status}`);
-          if (!recordsResponse.ok) throw new Error('Cannot read aa DNS records.');
-          const records = await recordsResponse.json();
-          console.log(`aa DNS records: ${JSON.stringify((records.result || []).map(({type,name,content,proxied}) => ({type,name,content,proxied})))}`);
+          if (recordsResponse.ok) {
+            const records = await recordsResponse.json();
+            console.log(`aa DNS records: ${JSON.stringify((records.result || []).map(({type,name,content,proxied}) => ({type,name,content,proxied})))}`);
+          } else {
+            console.log('DNS record contents are not readable with the current API token; public DNS resolution will be checked by smoke test.');
+          }
           JS
+      - name: Capture Worker runtime errors for smoke diagnostics
+        if: inputs.mode == 'smoke'
+        run: |
+          set +e
+          npx --yes wrangler@4.173.1 tail cf-worker-quota --format json --sampling-rate 100 --status error >/tmp/cf-worker-tail.jsonl 2>&1 &
+          tail_pid=$!
+          sleep 6
+          node --input-type=module - <<'JS'
+          const base = `https://cf-worker-quota.${process.env.WORKERS_SUBDOMAIN}.workers.dev`;
+          for (const path of ['/', '/buy', '/payment-qr/alipay.jpg']) {
+            try {
+              const response = await fetch(base + path, { redirect: 'manual', signal: AbortSignal.timeout(12000) });
+              console.log(`diagnostic request ${path}: HTTP ${response.status}, CF-Ray ${response.headers.get('cf-ray') || 'n/a'}`);
+              await response.body?.cancel();
+            } catch (error) { console.log(`diagnostic request ${path} failed: ${error.name} ${error.cause?.code || ''}`); }
+          }
+          JS
+          sleep 6
+          kill "$tail_pid" 2>/dev/null || true
+          wait "$tail_pid" 2>/dev/null || true
+          cat /tmp/cf-worker-tail.jsonl || true
       - name: Identify existing Worker script names (read-only)
         run: |
           node --input-type=module - <<'JS'
