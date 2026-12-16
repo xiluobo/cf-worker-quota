@@ -51,6 +51,36 @@ jobs:
           const body = await response.json();
           const names = Array.isArray(body.result) ? body.result.map((script) => script.id) : [];
           console.log(`Worker script names: ${JSON.stringify(names)}`);
+          const worker = await fetch(`https://api.cloudflare.com/client/v4/accounts/${process.env.CLOUDFLARE_ACCOUNT_ID}/workers/scripts/cf-worker-quota/settings`, {
+            headers: { Authorization: `Bearer ${process.env.CLOUDFLARE_API_TOKEN}` },
+            signal: AbortSignal.timeout(20000)
+          });
+          console.log(`cf-worker-quota settings API status: ${worker.status}`);
+          if (worker.ok) {
+            const settings = await worker.json();
+            const bindings = settings.result?.bindings || [];
+            console.log(`cf-worker-quota binding metadata: ${JSON.stringify(bindings.map(({type, name}) => `${type}:${name}`))}`);
+          }
+          const zones = await fetch(`https://api.cloudflare.com/client/v4/zones?name=xiluobo.eu.org`, {
+            headers: { Authorization: `Bearer ${process.env.CLOUDFLARE_API_TOKEN}` },
+            signal: AbortSignal.timeout(20000)
+          });
+          console.log(`zone lookup API status: ${zones.status}`);
+          if (zones.ok) {
+            const zoneBody = await zones.json();
+            const zoneId = zoneBody.result?.[0]?.id;
+            if (zoneId) {
+              const routes = await fetch(`https://api.cloudflare.com/client/v4/zones/${zoneId}/workers/routes`, {
+                headers: { Authorization: `Bearer ${process.env.CLOUDFLARE_API_TOKEN}` },
+                signal: AbortSignal.timeout(20000)
+              });
+              console.log(`zone Worker routes API status: ${routes.status}`);
+              if (routes.ok) {
+                const routeBody = await routes.json();
+                console.log(`zone Worker route mappings: ${JSON.stringify((routeBody.result || []).map(({pattern, script}) => ({pattern, script: script || null})))}`);
+              }
+            }
+          }
           JS
       - name: Prepare production config from the existing Worker settings
         run: node scripts/prepare-deploy.mjs
