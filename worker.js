@@ -130,14 +130,24 @@ function parsePayQrUrl(value) {
 }
 __name(parsePayQrUrl, "parsePayQrUrl");
 function nodeCountries(nodes) {
-  const seen = /* @__PURE__ */ new Map();
-  for (const n of nodes || []) {
-    const code = String(n.country || "").toUpperCase();
-    if (!code || seen.has(code)) continue;
+  if (!(nodes || []).length) return [];
+  const preferred = ["US", "HK", "JP", "SG", "GB", "DE", "FR", "NL", "CA", "AU", "KR", "TW", "CH", "SE", "IN", "BR", "AE", "TR", "RU", "ES", "IT"];
+  const entries = Object.entries(ALL_COUNTRIES).filter(([code]) => /^[A-Z]{2}$/.test(code));
+  const byCode = new Map(entries);
+  const list = [];
+  const seen = new Set();
+  for (const code of preferred) {
+    if (!byCode.has(code) || seen.has(code)) continue;
+    seen.add(code);
     const info = resolveCountry(code);
-    seen.set(code, { code, label: (info.cn + info.flag).slice(0, 100) });
+    list.push({ code, label: (info.cn + info.flag).slice(0, 100) });
   }
-  return [...seen.values()];
+  const rest = entries.filter(([code]) => !seen.has(code)).sort((a, b) => a[1].localeCompare(b[1], "zh-Hans-CN") || a[0].localeCompare(b[0]));
+  for (const [code] of rest) {
+    const info = resolveCountry(code);
+    list.push({ code, label: (info.cn + info.flag).slice(0, 100) });
+  }
+  return list;
 }
 __name(nodeCountries, "nodeCountries");
 function countryLabel(code) {
@@ -145,6 +155,22 @@ function countryLabel(code) {
   return (info.cn + info.flag).slice(0, 100) || String(code || "");
 }
 __name(countryLabel, "countryLabel");
+function normalizeCountryLabel(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  const info = resolveCountry(raw);
+  if (info.code) return (info.cn + info.flag).slice(0, 100);
+  return raw.replace(/\s*[A-Za-z]{2}$/, "").trim() || raw;
+}
+__name(normalizeCountryLabel, "normalizeCountryLabel");
+function formatBeijing(ms) {
+  const t = Number(ms);
+  if (!Number.isFinite(t)) return "";
+  const d = new Date(t + 8 * 36e5);
+  const pad = (n) => String(n).padStart(2, "0");
+  return d.getUTCFullYear() + "-" + pad(d.getUTCMonth() + 1) + "-" + pad(d.getUTCDate()) + " " + pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes());
+}
+__name(formatBeijing, "formatBeijing");
 function intEnv(value, def, min, max) {
   if (value === void 0 || value === null || String(value).trim() === "") return def;
   const n = Number(value);
@@ -284,20 +310,75 @@ function accountUsage(account) {
 }
 __name(accountUsage, "accountUsage");
 function effectiveConfig(cfg, account) {
-  if (account.source === "owner") return { ...cfg, table: "traffic" };
-  const code = String(account.country || "").toUpperCase();
-  const nodes = code ? cfg.nodes.filter((n) => String(n.country || "").toUpperCase() === code) : cfg.nodes;
+  if (account.source === "owner") return { ...cfg, country: normalizeCountryLabel(cfg.country), table: "traffic" };
+  const rawCode = String(account.country || "").trim().toUpperCase();
+  const isWorld = rawCode === "WORLD" || rawCode === "GLOBAL" || rawCode.includes("\u4E16\u754C") || rawCode.includes("\u5168\u7403");
+  const code = isWorld ? "WORLD" : rawCode;
+  const matched = isWorld || !code ? cfg.nodes : cfg.nodes.filter((n) => String(n.country || "").toUpperCase() === code);
+  const baseNodes = matched.length ? matched : cfg.nodes;
+  const country = code ? countryLabel(code) : normalizeCountryLabel(cfg.country);
+  const nodes = baseNodes.map((n, i) => ({ ...n, name: country + "-" + (i + 1) }));
   return {
     ...cfg,
     uuid: account.uuid,
     total: account.total,
     expires: account.expires,
-    country: code ? countryLabel(code) : cfg.country,
+    country,
+    countryCode: code || cfg.countryCode,
     nodes,
     table: "users"
   };
 }
 __name(effectiveConfig, "effectiveConfig");
+async function getNodeIndex(db, uuid, total) {
+  try {
+    await db.prepare("CREATE TABLE IF NOT EXISTS node_rotation (uuid TEXT PRIMARY KEY, idx INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0)").bind().first();
+    const row = await db.prepare("SELECT idx FROM node_rotation WHERE uuid = ?").bind(uuid).first();
+    let idx = Number(row?.idx ?? 0);
+    if (!Number.isInteger(idx) || idx < 0) idx = 0;
+    if (total > 0 && idx >= total) idx = total - 1;
+    return idx;
+  } catch { return 0; }
+}
+__name(getNodeIndex, "getNodeIndex");
+async function singleNodeView(db, cfg, account) {
+  const rcfg = effectiveConfig(cfg, account);
+  if (account.source !== "user") return { rcfg, nodes: withDisplayNames(directNodes(rcfg, rcfg.nodes), accountUsage(account), rcfg.country) };
+  const pool = directNodes(rcfg, rcfg.nodes);
+  const idx = pool.length ? await getNodeIndex(db, account.uuid, pool.length) : 0;
+  const node = pool[idx] ? [{ ...pool[idx], name: normalizeCountryLabel(rcfg.country) + "-" + (idx + 1) }] : [];
+  return { rcfg: { ...rcfg, nodeIndex: idx, nodeTotal: pool.length, nodeRemaining: Math.max(0, pool.length - 1 - idx) }, nodes: node, pool };
+}
+__name(singleNodeView, "singleNodeView");
+async function handleRotateNode(request, db, cfg, account, url) {
+  if (account.source !== "user") throw new PublicError("Owner cannot rotate node here", 403);
+  const usage = accountUsage(account);
+  if (account.status !== "active" || usage.expired || usage.exhausted) throw new PublicError("账号当前不可用，无法轮换节点", 403);
+  try { await checkRateLimit(db, "rotate-node:" + account.uuid, 10, 36e5); }
+  catch (e) { if (e instanceof PublicError && e.status === 429) throw e; }
+  const rcfg = effectiveConfig(cfg, account);
+  const pool = directNodes(rcfg, rcfg.nodes);
+  const idx = await getNodeIndex(db, account.uuid, pool.length);
+  if (idx >= pool.length - 1) throw new PublicError("备用节点已用完，请联系商家", 400);
+  await db.prepare(`INSERT INTO node_rotation (uuid, idx, updated_ms) VALUES (?, ?, ?)
+    ON CONFLICT(uuid) DO UPDATE SET idx = excluded.idx, updated_ms = excluded.updated_ms`).bind(account.uuid, idx + 1, Date.now()).first();
+  let next;
+  try {
+    next = await rotateUserUuid(db, account.uuid);
+  } catch (error) {
+    throw storageError(error);
+  }
+  await auditLog(db, "rotate_node", account.uuid, "node " + (idx + 1) + " -> " + (idx + 2) + " of " + pool.length + "; uuid rotated to " + next.slice(0, 8) + "\u2026", clientIP(request));
+  const res = redirect303("/" + next);
+  try {
+    const { results } = await db.prepare("SELECT id FROM orders WHERE uuid = ? ORDER BY created_ms DESC").bind(next).all();
+    const linked = (results || []).map((r) => String(r.id || "").toUpperCase()).filter((id) => /^ORD-[0-9A-F]{32}$/.test(id));
+    const ids = [...linked, ...parseMyOrders(request)].filter((id, i, a) => a.indexOf(id) === i).slice(0, 20);
+    if (ids.length) res.headers.set("Set-Cookie", myOrdersCookie(ids));
+  } catch {}
+  return res;
+}
+__name(handleRotateNode, "handleRotateNode");
 function uuidFromHeader(data) {
   if (!data || data.length < 17) return null;
   const hex = Array.from(data.subarray(1, 17), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -441,6 +522,10 @@ async function rotateUserUuid(db, oldUuid) {
     VALUES (?, '', '', '', '', ?)`).bind(next, now).first();
   await db.prepare("UPDATE usage_marks SET uuid = ? WHERE uuid = ?").bind(next, id).first();
   await db.prepare("DELETE FROM connections WHERE uuid = ?").bind(id).first();
+  try {
+    await db.prepare("CREATE TABLE IF NOT EXISTS node_rotation (uuid TEXT PRIMARY KEY, idx INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0)").bind().first();
+    await db.prepare("UPDATE node_rotation SET uuid = ?, updated_ms = ? WHERE uuid = ?").bind(next, now, id).first();
+  } catch {}
   return next;
 }
 __name(rotateUserUuid, "rotateUserUuid");
@@ -686,13 +771,18 @@ async function handleNodeHealthReport(request, db, cfg) {
 }
 __name(handleNodeHealthReport, "handleNodeHealthReport");
 function displayName(node, usage) {
-  if (!usage) return node.name;
-  const date = new Date(usage.expires).toISOString().slice(0, 10);
-  return `${node.name} | \u5269${(usage.remaining / GIB).toFixed(2)}G/\u5171${(usage.total / GIB).toFixed(2)}G | ${date}`;
+  const base = String(node.name || "").split(" | ")[0].trim();
+  const m = /^(.*?)-(\d+)$/.exec(base);
+  if (m) return normalizeCountryLabel(m[1]) + "-" + m[2];
+  return normalizeCountryLabel(base) || base;
 }
 __name(displayName, "displayName");
-function withDisplayNames(nodes, usage) {
-  return nodes.map((n) => ({ ...n, name: displayName(n, usage) }));
+function withDisplayNames(nodes, usage, country = "") {
+  const label = country ? normalizeCountryLabel(country) : "";
+  return nodes.map((n, i) => {
+    const renamed = label ? { ...n, name: label + "-" + (i + 1) } : n;
+    return { ...renamed, name: displayName(renamed, usage) };
+  });
 }
 __name(withDisplayNames, "withDisplayNames");
 function parseSingleNode(kind, count = DEFAULT_HOSTS.length) {
@@ -707,7 +797,10 @@ function isSubscriptionKind(kind) {
 }
 __name(isSubscriptionKind, "isSubscriptionKind");
 function directNodes(cfg, nodes) {
-  return cfg.tlsOnly ? nodes.filter((n) => n.tls) : nodes;
+  const list = cfg.tlsOnly ? nodes.filter((n) => n.tls) : nodes;
+  const label = normalizeCountryLabel(cfg.country);
+  if (!label) return list;
+  return list.map((n, i) => ({ ...n, name: label + "-" + (i + 1) }));
 }
 __name(directNodes, "directNodes");
 async function charge(db, cfg, bytes) {
@@ -887,6 +980,14 @@ async function handleRequest(request, env, ctx) {
   }
   const cfg = readConfig(env);
   const parts = url.pathname.split("/");
+  // 路由整合：客户面板 /dashboard*、管理员入口 /admin（旧路由保留兼容）
+  if (!ws && (request.method === "GET" || request.method === "HEAD")) {
+    const redirect = (to) => new Response(null, { status: 302, headers: { Location: to, "Cache-Control": "no-store" } });
+    if (url.pathname === "/dashboard" || url.pathname === "/dashboard/buy") return redirect("/buy" + url.search);
+    if (url.pathname === "/admin" || url.pathname === "/admin/") return redirect("/" + cfg.uuid + "/admin/users");
+    if (url.pathname === "/dashboard/orders") return renderMyOrders(request, database(env));
+    if (url.pathname === "/dashboard/subscription") return renderMySubscription(request, database(env));
+  }
   if (parts[1] === "buy" || parts[1] === "order" || parts[1] === "payment-qr") {
     if (ws) return response("Not found", 404);
     return handlePublic(request, env, cfg, url, parts);
@@ -901,7 +1002,7 @@ async function handleRequest(request, env, ctx) {
     if (parts.length < 2 || !equalUUID(parts[1], cfg.uuid)) return response("Not found", 404);
     return handleAdmin(request, env, cfg, url, parts);
   }
-  if (request.method !== "GET" && request.method !== "HEAD" && !(request.method === "POST" && kind === "rotate" && parts.length === 3))
+  if (request.method !== "GET" && request.method !== "HEAD" && !(request.method === "POST" && (kind === "rotate" || kind === "rotate-node") && parts.length === 3))
     return response("Method not allowed", 405, void 0, { Allow: "GET, HEAD" });
   if (ws) {
     if (url.pathname !== "/" && url.pathname !== "/ws") return response("Not found", 404);
@@ -924,7 +1025,10 @@ async function handleRequest(request, env, ctx) {
     return response("Not found", 404);
   }
   const usage = accountUsage(account);
-  const rcfg = effectiveConfig(cfg, account);
+  if (kind === "rotate-node" && parts.length === 3) {
+    if (request.method !== "POST") return response("Method not allowed", 405, void 0, { Allow: "POST" });
+    return handleRotateNode(request, db, cfg, account, url);
+  }
   if (kind === "rotate" && parts.length === 3) {
     if (request.method !== "POST") return response("Method not allowed", 405, void 0, { Allow: "POST" });
     return handleSelfRotate(request, db, cfg, account, url);
@@ -938,8 +1042,10 @@ async function handleRequest(request, env, ctx) {
     await recordUsageMark(db, account.uuid, account.used);
     await recordIpBinding(db, account.uuid, clientIP(request), clientCountry(request));
   }
-  const displayNodes = withDisplayNames(directNodes(rcfg, rcfg.nodes), usage);
-  const health = await getNodeHealth(db, cfg, rcfg.nodes);
+  const view = await singleNodeView(db, cfg, account);
+  const rcfg = view.rcfg;
+  const displayNodes = view.nodes;
+  const health = await getNodeHealth(db, cfg, displayNodes);
   return renderPage(rcfg, usage, url.origin, displayNodes, account.status !== "active" ? "\u5DF2\u505C\u7528" : null, account, health);
 }
 __name(handleRequest, "handleRequest");
@@ -977,71 +1083,178 @@ async function handleSelfRotate(request, db, cfg, account, url) {
   <p><small>\u4E0B\u6B21\u8F6E\u6362\u9700\u95F4\u9694 ${cfg.rotateIntervalDays} \u5929\u3002</small></p></section>`, "'self'");
 }
 __name(handleSelfRotate, "handleSelfRotate");
-function simplePage(title, body, imgSrc = "'none'", cspExtra = "", pageClass = "") {
-  const html = [
-    '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>',
-    escapeHTML(title),
-    "</title><style>",
-    "*{box-sizing:border-box}",
-    ":root{color-scheme:light}",
-    'body{min-height:100vh;font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;background:#f4f7fb;color:#172437}',
-    "main{width:calc(100% - 32px);max-width:720px;margin:clamp(16px,4vw,36px) auto;padding:0 0 24px}",
-    "main>h1{margin:0 0 18px;font-size:clamp(1.55rem,4vw,2rem);line-height:1.2;letter-spacing:-.02em}",
-    "section{background:#fff;padding:clamp(16px,3vw,24px);border:1px solid #e1e8f0;border-radius:16px;margin:16px 0;box-shadow:0 8px 24px #1724370a}",
-    "h2{font-size:1.15rem;line-height:1.3;margin:0 0 12px}",
-    "small{color:#526273}",
-    "label{display:block;margin-top:12px;font-weight:600}",
-    "input:not([type=hidden]),select{display:block;width:100%;min-height:44px;padding:10px 12px;border:1px solid #bcc8d7;border-radius:8px;background:#fff;color:inherit;font:inherit}",
-    "input[type=radio]{display:inline-block;width:auto;min-height:0;margin-right:6px;accent-color:#145ad3}",
-    "button{min-height:44px;padding:10px 16px;border:0;border-radius:9px;background:#145ad3;color:#fff;cursor:pointer;font:inherit;font-weight:650;transition:background-color .15s,transform .15s}",
-    "button:hover{background:#0e49b2;transform:translateY(-1px)}",
-    "a{color:#145ad3}",
-    ":focus-visible{outline:3px solid #60a5fa;outline-offset:3px}",
-    "table{width:100%;border-collapse:collapse}",
-    "td,th{border-bottom:1px solid #e3e9f0;padding:10px 8px;text-align:left;vertical-align:top}",
-    ".table-wrap{overflow:auto;overscroll-behavior-x:contain;border:1px solid #e3e9f0;border-radius:10px}",
-    ".qr{border:2px dashed #bcc8d7;border-radius:12px;padding:20px;text-align:center;color:#526273}",
-    ".qr-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:14px;margin:18px 0}",
-    ".qr-card{min-width:0;border:1px solid #dce5ef;border-radius:12px;padding:14px;background:#f8fafc;text-align:center}",
-    ".qr-card h2,.qr-extra h2{margin:0 0 8px;font-size:1.05rem}",
-    ".qr-card img{display:block;width:100%;max-width:320px;max-height:420px;object-fit:contain;margin:0 auto;border-radius:8px}",
-    ".qr-extra{margin-top:14px}",
-    ".qr img{display:block;max-width:260px;width:100%;height:auto;margin:10px auto 0}",
-    "details{margin:8px 0}",
-    "summary{cursor:pointer;color:#145ad3;font-weight:600}",
-    ".admin main{max-width:1200px}",
-    ".admin-head{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:18px 22px;background:#10243d;color:#fff;border-radius:16px}",
-    ".admin-head .admin-brand{margin:0;color:#fff;font-size:1.1rem;font-weight:750}",
-    ".admin-head p{margin:3px 0 0;color:#d4dfeb;font-size:13px}",
-    ".admin-nav{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0 20px}",
-    ".admin-nav a{display:inline-flex;align-items:center;min-height:44px;text-decoration:none;color:#33465d;background:#fff;border:1px solid #dbe3ed;border-radius:9px;padding:8px 15px;font-weight:650}",
-    ".admin-nav a[aria-current=page]{background:#145ad3;border-color:#145ad3;color:#fff}",
-    ".admin-section{background:#fff;padding:20px;border:1px solid #e1e8f0;border-radius:14px;margin:14px 0;box-shadow:0 8px 24px #1724370a}",
-    ".admin-section h2{font-size:16px;margin:0 0 12px}",
-    ".metric-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:14px 0}",
-    ".metric{background:#fff;border:1px solid #e0e7f0;border-radius:12px;padding:16px}",
-    ".metric span{display:block;color:#526273;font-size:13px}",
-    ".metric strong{display:block;color:#172437;font-size:24px;margin-top:4px}",
-    ".table-wrap:focus-visible{outline:3px solid #60a5fa;outline-offset:3px}",
-    ".admin table{min-width:860px}",
-    ".admin th{background:#f6f8fb;color:#526273;font-size:13px;position:sticky;top:0}",
-    ".admin td{font-size:14px}",
-    ".admin tr:hover td{background:#f8fbff}",
-    ".admin form{white-space:nowrap}",
-    ".admin form button{min-height:38px;margin:3px 4px;padding:7px 10px;font-size:13px}",
-    ".admin .muted{color:#d4dfeb}",
-    ".health-line{margin:6px 0 12px;color:#526273;font-size:.9rem}",
-    ".admin-warning{background:#fff4e5;border:1px solid #e8a13a;color:#6b3d00;border-radius:12px;padding:14px 16px;margin:14px 0;font-weight:650}",
-    "@media(max-width:700px){main{width:calc(100% - 24px);margin:14px auto;padding-bottom:18px}.admin main{margin:14px auto}.admin-head{align-items:flex-start;flex-direction:column;padding:16px}.admin-section{padding:14px}.admin-nav a{padding:8px 11px}.metric-grid{grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}.metric strong{font-size:20px}}",
-    "@media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;transition-duration:.01ms!important}}",
-    '</style></head><body class="',
-    escapeHTML(pageClass),
-    '"><main><h1>',
-    escapeHTML(title),
-    "</h1>",
-    body,
-    "</main></body></html>"
-  ].join("");
+function simplePage(title, body, imgSrc = "'none'", cspExtra = "", pageClass = "", headExtra = "") {
+  const isAdmin = pageClass === "admin";
+  const topbar = isAdmin
+    ? '<header class="topbar"><a class="brand" href="/buy"><span class="brand-mark" aria-hidden="true">◆</span><span>全球优选节点</span></a><nav class="topnav" aria-label="管理导航"><span class="topnav-label">管理后台</span></nav></header>'
+    : '<header class="topbar"><a class="brand" href="/dashboard"><span class="brand-mark" aria-hidden="true">◆</span><span>全球优选节点</span></a><nav class="topnav" aria-label="用户导航"><a href="/dashboard">概览</a><a href="/buy">购买流量</a><a href="/dashboard/subscription">我的订阅节点</a><a href="/dashboard/orders">我的订单</a></nav></header>';
+  const html = `<!doctype html><html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">${headExtra}
+<title>${escapeHTML(title)} · 全球优选节点</title>
+<style>
+:root{
+  --bg:#f8fafc; --bg-elevated:#ffffff; --bg-subtle:#f1f5f9; --bg-hover:#e2e8f0;
+  --text:#0f172a; --text-secondary:#475569; --text-muted:#64748b;
+  --border:#e2e8f0; --border-strong:#cbd5e1;
+  --primary:#4f46e5; --primary-hover:#4338ca; --primary-soft:#eef2ff; --primary-fg:#ffffff;
+  --success:#10b981; --success-soft:#ecfdf5; --success-fg:#065f46;
+  --warning:#f59e0b; --warning-soft:#fffbeb; --warning-fg:#92400e;
+  --danger:#ef4444; --danger-soft:#fef2f2; --danger-fg:#991b1b;
+  --shadow-sm:0 1px 2px 0 rgb(15 23 42 / .05);
+  --shadow-md:0 4px 6px -1px rgb(15 23 42 / .08),0 2px 4px -2px rgb(15 23 42 / .05);
+  --shadow-lg:0 10px 15px -3px rgb(15 23 42 / .08),0 4px 6px -4px rgb(15 23 42 / .05);
+  --radius-sm:6px; --radius-md:10px; --radius-lg:14px; --radius-xl:20px; --radius-full:9999px;
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --bg:#0b1220; --bg-elevated:#111a2e; --bg-subtle:#1a2440; --bg-hover:#24305a;
+    --text:#f1f5f9; --text-secondary:#cbd5e1; --text-muted:#94a3b8;
+    --border:#1e293b; --border-strong:#334155;
+    --primary:#818cf8; --primary-hover:#a5b4fc; --primary-soft:#1e1b4b; --primary-fg:#0f172a;
+    --success:#34d399; --success-soft:#064e3b; --success-fg:#d1fae5;
+    --warning:#fbbf24; --warning-soft:#78350f; --warning-fg:#fef3c7;
+    --danger:#f87171; --danger-soft:#7f1d1d; --danger-fg:#fee2e2;
+    --shadow-sm:0 1px 2px 0 rgb(0 0 0 / .3);
+    --shadow-md:0 4px 6px -1px rgb(0 0 0 / .4);
+    --shadow-lg:0 10px 15px -3px rgb(0 0 0 / .5);
+  }
+}
+*,*::before,*::after{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;min-height:100vh;font:15px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,"Noto Sans SC","PingFang SC","Microsoft YaHei",sans-serif;color:var(--text);background:var(--bg);-webkit-font-smoothing:antialiased}
+body::before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;background:radial-gradient(ellipse 80% 50% at 50% -20%,rgb(79 70 229 / .12),transparent),radial-gradient(ellipse 60% 40% at 100% 0%,rgb(139 92 246 / .08),transparent)}
+main{width:calc(100% - 32px);max-width:1120px;margin:0 auto;padding:28px 0 64px}
+.admin main{max-width:1280px}
+main>h1{margin:0 0 24px;font-size:clamp(1.5rem,4vw,1.875rem);font-weight:700;line-height:1.2;letter-spacing:-.02em}
+.topbar{position:sticky;top:0;z-index:50;display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;padding:12px 0;margin:0 auto 8px;width:calc(100% - 32px);max-width:1120px;background:color-mix(in srgb,var(--bg) 85%,transparent);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border-bottom:1px solid var(--border)}
+.admin .topbar{max-width:1280px}
+.brand{display:inline-flex;align-items:center;gap:8px;font-weight:700;font-size:1.0625rem;text-decoration:none;color:var(--text);letter-spacing:-.01em}
+.brand-mark{display:inline-grid;place-items:center;width:28px;height:28px;border-radius:8px;background:linear-gradient(135deg,var(--primary),#8b5cf6);color:#fff;font-size:12px;box-shadow:0 4px 12px rgb(79 70 229 / .35)}
+.topnav{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.topnav a{display:inline-flex;align-items:center;min-height:36px;padding:6px 12px;border-radius:var(--radius-md);text-decoration:none;font-weight:500;font-size:.875rem;color:var(--text-secondary);transition:background .15s,color .15s}
+.topnav a:hover{background:var(--bg-subtle);color:var(--text)}
+.topnav-label{padding:6px 12px;font-size:.8125rem;color:var(--text-muted);font-weight:500}
+section{background:var(--bg-elevated);border:1px solid var(--border);border-radius:var(--radius-lg);padding:clamp(18px,3vw,28px);margin:18px 0;box-shadow:var(--shadow-sm)}
+h2{margin:0 0 14px;font-size:1.125rem;font-weight:650;line-height:1.3;letter-spacing:-.01em}
+h3{margin:0 0 10px;font-size:1rem;font-weight:650}
+small{color:var(--text-muted);font-size:.875em}
+p{margin:0 0 12px} p:last-child{margin-bottom:0}
+a{color:var(--primary);text-decoration:none} a:hover{text-decoration:underline}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+label{display:block;margin:14px 0 6px;font-weight:600;font-size:.875rem;color:var(--text)}
+label:first-child{margin-top:0}
+input:not([type=hidden]):not([type=radio]):not([type=checkbox]),select,textarea{display:block;width:100%;min-height:42px;padding:9px 12px;border:1px solid var(--border-strong);border-radius:var(--radius-md);background:var(--bg-elevated);color:var(--text);font:inherit;font-size:.9375rem;transition:border-color .15s,box-shadow .15s}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--primary);box-shadow:0 0 0 3px rgb(79 70 229 / .15)}
+input[readonly]{background:var(--bg-subtle);color:var(--text-secondary);cursor:default}
+input[type=radio],input[type=checkbox]{display:inline-block;width:auto;min-height:0;margin-right:8px;accent-color:var(--primary)}
+button,.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:42px;padding:9px 18px;border:1px solid transparent;border-radius:var(--radius-md);background:linear-gradient(135deg,var(--primary),#7c3aed);color:#fff;font:inherit;font-weight:600;font-size:.9375rem;cursor:pointer;transition:filter .15s,transform .1s,box-shadow .15s;box-shadow:var(--shadow-sm);text-decoration:none}
+button:hover,.btn:hover{filter:brightness(1.08);box-shadow:var(--shadow-md);text-decoration:none}
+button:active,.btn:active{transform:translateY(1px)}
+button:focus-visible,.btn:focus-visible,a:focus-visible,summary:focus-visible{outline:none;box-shadow:0 0 0 3px rgb(79 70 229 / .35)}
+button[type=submit]{min-width:120px}
+button.danger,.btn.danger{background:var(--danger);color:#fff}
+button.danger:hover,.btn.danger:hover{background:#dc2626;filter:none}
+button.secondary,.btn.secondary{background:var(--bg-elevated);color:var(--text);border-color:var(--border-strong)}
+button.secondary:hover,.btn.secondary:hover{background:var(--bg-subtle);filter:none}
+details{margin:8px 0} summary{cursor:pointer;color:var(--primary);font-weight:600}
+table{width:100%;border-collapse:collapse;font-size:.875rem}
+th,td{padding:11px 12px;text-align:left;border-bottom:1px solid var(--border);vertical-align:top}
+th{font-weight:600;font-size:.8125rem;color:var(--text-muted);text-transform:uppercase;letter-spacing:.03em;background:var(--bg-subtle);white-space:nowrap}
+thead th:first-child{border-top-left-radius:var(--radius-sm)} thead th:last-child{border-top-right-radius:var(--radius-sm)}
+tbody tr:hover{background:var(--bg-subtle)} tbody tr:last-child td{border-bottom:none}
+.table-wrap{overflow-x:auto;border:1px solid var(--border);border-radius:var(--radius-md);-webkit-overflow-scrolling:touch}
+.table-wrap table{min-width:720px}
+.steps{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 20px;padding:0;list-style:none}
+.steps li{display:inline-flex;align-items:center;gap:6px;padding:8px 14px;border-radius:var(--radius-full);font-size:.8125rem;font-weight:600;background:var(--bg-subtle);color:var(--text-secondary)}
+.steps li[aria-current=step]{background:linear-gradient(135deg,var(--primary),#7c3aed);color:#fff;box-shadow:0 4px 12px rgb(79 70 229 / .3)}
+.trust-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:14px;margin:0 0 20px}
+.trust-item{display:flex;gap:12px;align-items:flex-start;padding:16px;border:1px solid var(--border);border-radius:var(--radius-md);background:var(--bg-elevated)}
+.trust-icon{flex:none;display:grid;place-items:center;width:40px;height:40px;border-radius:var(--radius-md);background:linear-gradient(135deg,var(--primary),#8b5cf6);color:#fff;font-size:18px;box-shadow:0 4px 12px rgb(79 70 229 / .25)}
+.trust-item strong{display:block;font-size:.9375rem;font-weight:650;line-height:1.35}
+.trust-item small{display:block;margin-top:2px;font-size:.8125rem;line-height:1.45}
+.plan-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:14px;margin:12px 0 20px}
+.plan-card{position:relative;display:flex;gap:12px;align-items:flex-start;margin:0;padding:18px;border:1.5px solid var(--border);border-radius:var(--radius-lg);background:var(--bg-elevated);cursor:pointer;font-weight:600;transition:border-color .15s,box-shadow .15s,transform .15s}
+.plan-card:hover{border-color:var(--primary);box-shadow:var(--shadow-md);transform:translateY(-2px)}
+.plan-card:has(input:checked){border-color:var(--primary);background:var(--primary-soft);box-shadow:0 0 0 3px rgb(79 70 229 / .15),var(--shadow-md)}
+.plan-card--hot{border-color:#8b5cf6;background:linear-gradient(160deg,var(--primary-soft),var(--bg-elevated))}
+.plan-badge{position:absolute;top:-10px;right:14px;padding:3px 10px;border-radius:var(--radius-full);background:linear-gradient(135deg,#f59e0b,#ef4444);color:#fff;font-size:.6875rem;font-weight:700;box-shadow:0 4px 12px rgb(239 68 68 / .35)}
+.plan-tag{display:inline-block;margin-top:6px;padding:2px 10px;border-radius:var(--radius-full);background:var(--success-soft);color:var(--success-fg);font-size:.75rem;font-weight:600}
+.plan-card input{margin-top:3px;flex:none}
+.qr-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:16px;margin:18px 0}
+.qr-card{min-width:0;padding:16px;border:1px solid var(--border);border-radius:var(--radius-md);background:var(--bg-subtle);text-align:center}
+.qr-card h2,.qr-extra h2{margin:0 0 10px;font-size:1rem}
+.qr-card img{display:block;width:100%;max-width:280px;max-height:380px;object-fit:contain;margin:0 auto;border-radius:var(--radius-sm);background:#fff}
+.qr{border:2px dashed var(--border-strong);border-radius:var(--radius-lg);padding:24px;text-align:center;color:var(--text-muted)}
+.qr-extra{margin-top:14px}
+.qr img{display:block;max-width:240px;width:100%;height:auto;margin:12px auto 0;border-radius:var(--radius-sm)}
+.node-qr{max-width:340px;margin:14px auto;padding:18px 18px 16px;border:2px solid transparent;border-radius:20px;background:linear-gradient(#fff,#fff) padding-box,linear-gradient(135deg,#2563eb,#7c3aed) border-box;box-shadow:0 16px 36px rgb(79 70 229 / .18);text-align:center;color:#172437}
+.node-qr-head{display:flex;align-items:center;justify-content:center;gap:10px;text-align:left}
+.node-qr-mark{flex:none;display:grid;place-items:center;width:40px;height:40px;border-radius:12px;background:linear-gradient(135deg,#2563eb,#7c3aed);font-size:20px;box-shadow:0 8px 18px rgb(37 99 235 / .35)}
+.node-qr-head strong{display:block;font-size:1.05rem;line-height:1.3;background:linear-gradient(90deg,#2563eb,#7c3aed);-webkit-background-clip:text;background-clip:text;color:transparent}
+.node-qr-head small{display:block;color:#64748b;font-size:.85rem}
+.node-qr-img{width:fit-content;max-width:100%;margin:14px auto 10px;padding:10px;background:#fff;border:1px solid #e0e7ff;border-radius:16px;box-shadow:inset 0 0 0 1px #f1f5f9}
+.node-qr-img svg{display:block;width:min(220px,72vw);height:auto}
+.node-qr-hint{margin:0;font-weight:650;color:#334155;line-height:1.5}
+.node-qr-hint small{font-weight:400;color:#64748b}
+.kv-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:14px;margin:0}
+.kv-grid dt{font-size:.75rem;color:var(--text-muted);text-transform:uppercase;letter-spacing:.04em;font-weight:600;margin-bottom:4px}
+.kv-grid dd{margin:0;font-weight:600;overflow-wrap:anywhere}
+.kv-grid dd.big{font-weight:700;font-size:1.25rem}
+.kv-grid dd.sub{font-size:.8125rem;color:var(--text-muted);font-weight:400}
+.admin-head{display:flex;flex-direction:column;align-items:flex-start;gap:4px;padding:14px 16px;background:var(--bg-elevated);border:1px solid var(--border);border-radius:var(--radius-lg);box-shadow:var(--shadow-sm)}
+.admin-head .admin-brand{margin:0;font-size:1.125rem;font-weight:700;color:var(--text)}
+.admin-head p{margin:2px 0 0;color:var(--text-muted);font-size:.8125rem}
+.admin-layout{display:grid;grid-template-columns:220px minmax(0,1fr);gap:20px;align-items:start}
+.admin-sidebar{position:sticky;top:76px;display:flex;flex-direction:column;gap:14px;min-width:0}
+.admin-content{min-width:0}
+.admin-nav{display:flex;flex-direction:column;gap:4px;margin:0;padding:10px;background:var(--bg-elevated);border:1px solid var(--border);border-radius:var(--radius-lg);box-shadow:var(--shadow-sm)}
+.admin-nav a{display:flex;align-items:center;gap:8px;width:100%;min-height:40px;padding:8px 12px;border-radius:var(--radius-md);text-decoration:none;font-weight:500;font-size:.875rem;color:var(--text-secondary);transition:background .15s,color .15s}
+.admin-nav a:hover{background:var(--bg-subtle);color:var(--text)}
+.admin-nav a[aria-current=page]{background:linear-gradient(135deg,var(--primary),#7c3aed);color:#fff;font-weight:600;box-shadow:0 4px 12px rgb(79 70 229 / .25)}
+.admin-section{background:var(--bg-elevated);padding:22px;border:1px solid var(--border);border-radius:var(--radius-lg);margin:16px 0;box-shadow:var(--shadow-sm)}
+.admin-section h2{font-size:1rem;margin:0 0 14px}
+.admin-section-meta{color:var(--text-muted);font-size:.8125rem;font-weight:500;margin:-6px 0 12px}
+.metric-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px;margin:0}
+.metric{position:relative;padding:18px;background:var(--bg-elevated);border:1px solid var(--border);border-radius:var(--radius-lg);box-shadow:var(--shadow-sm);overflow:hidden}
+.metric::before{content:"";position:absolute;inset:0 auto 0 0;width:3px;background:linear-gradient(180deg,var(--primary),#8b5cf6)}
+.metric-icon{display:inline-grid;place-items:center;width:36px;height:36px;margin-bottom:8px;border-radius:var(--radius-md);background:var(--primary-soft);font-size:18px}
+.metric span{display:block;color:var(--text-muted);font-size:.8125rem;font-weight:500}
+.metric strong{display:block;color:var(--text);font-size:1.5rem;font-weight:700;margin-top:2px;letter-spacing:-.02em}
+.admin .table-wrap{overflow-x:auto}
+.admin table{width:100%;min-width:1100px;table-layout:auto;font-size:.875rem;line-height:1.5}
+.admin th,.admin td{padding:11px 12px;white-space:nowrap;vertical-align:top}
+.admin th{position:sticky;top:0}
+.admin td.wrap{white-space:normal;overflow-wrap:anywhere;min-width:220px}
+.admin .actions{white-space:nowrap}
+.admin form{white-space:nowrap}
+.admin form button{min-height:34px;min-width:0;margin:2px 3px;padding:5px 10px;font-size:.8125rem}
+.admin .detail-link{font-weight:650}
+.admin .detail-actions{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:16px 0}
+.admin .detail-form{max-width:520px}
+.admin .danger-zone{border-color:var(--danger)}
+.admin .back-link{display:inline-block;margin:0 0 14px;font-weight:600}
+.admin-users-table{min-width:1420px}
+.admin-orders-table{min-width:1320px}
+.admin-nodes-table{min-width:920px}
+.admin-audit-table{min-width:1080px}
+.admin .muted{color:var(--text-muted)}
+.admin-warning{background:var(--warning-soft);border:1px solid var(--warning);color:var(--warning-fg);border-radius:var(--radius-md);padding:14px 16px;margin:16px 0;font-weight:500;font-size:.875rem}
+.health-line{margin:2px 0 6px;color:var(--text-muted);font-size:.75rem;overflow-wrap:anywhere}
+.empty-state{text-align:center;padding:48px 24px;color:var(--text-muted)}
+.empty-state-icon{display:inline-grid;place-items:center;width:64px;height:64px;margin-bottom:14px;border-radius:var(--radius-full);background:var(--bg-subtle);font-size:28px}
+@media (max-width:900px){.admin-layout{grid-template-columns:minmax(0,1fr)}.admin-sidebar{position:static}.admin-nav{flex-direction:row;flex-wrap:wrap}.admin-nav a{width:auto}}
+@media (max-width:640px){main{width:calc(100% - 24px);padding:20px 0 48px}.topbar{width:calc(100% - 24px);padding:10px 0}.topnav{gap:2px}.topnav a{padding:6px 10px;font-size:.8125rem}.admin-head{padding:16px}.admin-section{padding:16px}.metric-grid{grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}.metric strong{font-size:1.25rem}.empty-state{padding:32px 16px}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
+</style>
+</head><body class="${escapeHTML(pageClass)}">
+${topbar}
+<main>
+<h1>${escapeHTML(title)}</h1>
+${body}
+</main>
+</body></html>`;
   return response(html, 200, "text/html; charset=utf-8", {
     "Content-Security-Policy": "default-src 'none'; img-src " + imgSrc + "; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" + (cspExtra ? "; " + cspExtra : "")
   });
@@ -1049,19 +1262,100 @@ function simplePage(title, body, imgSrc = "'none'", cspExtra = "", pageClass = "
 __name(simplePage, "simplePage");
 function adminPage(title, active, body, cfg) {
   const warning = cfg && !cfg.adminPassword ? '<p class="admin-warning" role="alert">\u5C1A\u672A\u8BBE\u7F6E ADMIN \u7BA1\u7406\u5458\u5BC6\u7801\uFF1A\u540E\u53F0\u76EE\u524D\u53EA\u9760 URL \u91CC\u7684\u7AD9\u957F UUID \u4FDD\u62A4\u3002\u8BF7\u5728 Cloudflare Worker \u8BBE\u7F6E\u4E2D\u6DFB\u52A0 ADMIN\uFF08\u5EFA\u8BAE\u7528\u5BC6\u94A5\u7C7B\u578B\uFF09\uFF0C\u8BBE\u7F6E\u540E\u540E\u53F0\u8FD8\u9700\u8981\u767B\u5F55\u5BC6\u7801\u3002</p>' : "";
-  const nav = [["users", "\u7528\u6237\u7BA1\u7406"], ["orders", "\u8BA2\u5355\u7BA1\u7406"], ["nodes", "\u8282\u70B9\u5065\u5EB7"], ["audit", "\u5BA1\u8BA1\u65E5\u5FD7"]].map(([key, label]) => '<a href="' + key + '"' + (key === active ? ' aria-current="page"' : "") + ">" + label + "</a>").join("");
-  const shell = '<header class="admin-head"><div><p class="admin-brand">cf-worker-quota</p><p>\u7AD9\u957F\u63A7\u5236\u53F0 \xB7 ' + escapeHTML(title) + '</p></div><span class="muted">Cloudflare Worker</span></header><nav class="admin-nav" aria-label="\u7BA1\u7406\u5BFC\u822A">' + nav + "</nav>" + warning + body;
+  const base = cfg && cfg.uuid ? "/" + cfg.uuid + "/admin/" : "";
+  const nav = [["dashboard", "\u4EEA\u8868\u76D8"], ["users", "\u7528\u6237\u4E0E\u8BA2\u5355"], ["nodes", "\u8282\u70B9\u7BA1\u7406"], ["audit", "\u5BA1\u8BA1\u65E5\u5FD7"]].map(([key, label]) => '<a href="' + base + (key === "dashboard" ? "users" : key) + '"' + (key === active ? ' aria-current="page"' : "") + ">" + label + "</a>").join("");
+  const shell = '<div class="admin-layout"><aside class="admin-sidebar"><header class="admin-head"><div><p class="admin-brand">全球优选节点</p><p>\u7AD9\u957F\u63A7\u5236\u53F0 \xB7 ' + escapeHTML(title) + '</p></div><span class="muted">Cloudflare Worker</span></header><nav class="admin-nav" aria-label="\u7BA1\u7406\u5BFC\u822A">' + nav + '</nav></aside><div class="admin-content">' + warning + body + "</div></div>";
   return simplePage(title, shell, "'none'", "", "admin");
 }
 __name(adminPage, "adminPage");
 function adminMetrics(items) {
-  return `<div class="metric-grid">${items.map(([label, value]) => `<div class="metric"><span>${escapeHTML(label)}</span><strong>${escapeHTML(String(value))}</strong></div>`).join("")}</div>`;
+  const icons = { "用户总数": "👥", "正常用户": "✅", "剩余总流量": "📊", "订单总数": "🧾", "待处理": "⏳", "已开通": "🚀", "收入统计": "💰", "节点总数": "🌐", "24 小时内正常": "🟢", "24 小时内异常": "🔴", "记录数": "📝", "显示范围": "📅" };
+  const grid = `<div class="metric-grid">${items.map(([label, value]) => `<div class="metric"><span class="metric-icon" aria-hidden="true">${icons[label] || "📈"}</span><span>${escapeHTML(label)}</span><strong>${escapeHTML(String(value))}</strong></div>`).join("")}</div>`;
+  return `<section class="admin-section"><h2>数据统计</h2>${grid}</section>`;
 }
 __name(adminMetrics, "adminMetrics");
 function redirect303(location) {
   return new Response(null, { status: 303, headers: { Location: location, "Cache-Control": "no-store" } });
 }
 __name(redirect303, "redirect303");
+
+var MY_ORDERS_COOKIE = "my_orders";
+var MY_ORDERS_MAX_AGE = 90 * 86400;
+function parseMyOrders(request) {
+  const cookie = request.headers.get("Cookie") || "";
+  const m = /(?:^|;\s*)my_orders=([^;]+)/.exec(cookie);
+  if (!m) return [];
+  let raw = m[1];
+  try { raw = decodeURIComponent(raw); } catch {}
+  const seen = new Set();
+  const ids = [];
+  for (const part of raw.split(",")) {
+    const id = part.trim().toUpperCase();
+    if (/^ORD-[0-9A-F]{32}$/.test(id) && !seen.has(id)) { seen.add(id); ids.push(id); }
+    if (ids.length >= 20) break;
+  }
+  return ids;
+}
+__name(parseMyOrders, "parseMyOrders");
+function myOrdersCookie(ids) {
+  const value = encodeURIComponent(ids.slice(0, 20).join(","));
+  return MY_ORDERS_COOKIE + "=" + value + "; HttpOnly; Path=/; SameSite=Lax; Secure; Max-Age=" + MY_ORDERS_MAX_AGE;
+}
+__name(myOrdersCookie, "myOrdersCookie");
+async function renderMyOrders(request, db) {
+  const e = escapeHTML;
+  const ids = parseMyOrders(request);
+  const empty = '<section style="text-align:center;padding:40px 24px"><div style="font-size:40px" aria-hidden="true">\u{1F512}</div><h2>暂无订单记录</h2><p><small>购买后订单会保存在本浏览器，可在此查看开通状态。</small></p><p><a href="/buy"><button type="button">去购买流量</button></a></p></section>';
+  if (!ids.length) return simplePage("我的订单", empty);
+  const orders = [];
+  for (const id of ids) {
+    let order = null;
+    try { order = await getOrder(db, id); } catch (error) { throw storageError(error); }
+    if (order) orders.push(order);
+  }
+  if (!orders.length) return simplePage("我的订单", empty);
+  const statusText = { pending: "待确认", active: "已开通", approved: "已开通", rejected: "已拒绝" };
+  const rows = orders.map((o) => '<section><dl class="kv-grid">'
+    + '<div><dt>订单号</dt><dd>' + e(o.id.slice(0, 10)) + '…' + e(o.id.slice(-6)) + '</dd></div>'
+    + '<div><dt>套餐</dt><dd>' + e(o.plan_label) + ' · ' + o.traffic_gb + 'G / ' + o.days + '天</dd></div>'
+    + '<div><dt>国家</dt><dd>' + e(countryLabel(o.country)) + '</dd></div>'
+    + '<div><dt>金额</dt><dd>¥' + o.amount_cny + '</dd></div>'
+    + '<div><dt>状态</dt><dd>' + e(statusText[o.status] || o.status) + '</dd></div>'
+    + '<div><dt>下单时间</dt><dd>' + e(formatBeijing(o.created_ms)) + '</dd></div>'
+    + '</dl><p style="margin-top:14px"><a class="btn" href="/order/' + e(o.id) + '">查看订单</a>'
+    + (o.status === "active" && o.uuid ? ' <a class="btn secondary" href="/' + e(o.uuid) + '">我的流量页</a>' : '')
+    + '</p></section>').join("");
+  const res = simplePage("我的订单", rows + '<p><small>订单记录保存在本浏览器 90 天；换设备请使用下单后的订单链接。</small></p>');
+  res.headers.set("Set-Cookie", myOrdersCookie(orders.map((o) => o.id)));
+  return res;
+}
+__name(renderMyOrders, "renderMyOrders");
+async function renderMySubscription(request, db) {
+  const ids = parseMyOrders(request);
+  const empty = '<section style="text-align:center;padding:40px 24px"><div style="font-size:40px" aria-hidden="true">\u{1F512}</div><h2>暂无已开通的订阅节点</h2><p><small>购买并开通后，节点会显示在这里。订单记录保存在本浏览器 90 天；换设备请使用下单后的订单链接。</small></p><p><a href="/buy"><button type="button">去购买流量</button></a> <a href="/dashboard/orders"><button type="button" class="secondary">我的订单</button></a></p></section>';
+  if (!ids.length) return simplePage("我的订阅节点", empty);
+  const orders = [];
+  for (const id of ids) {
+    let order = null;
+    try { order = await getOrder(db, id); } catch (error) { throw storageError(error); }
+    if (order) orders.push(order);
+  }
+  if (!orders.length) return simplePage("我的订阅节点", empty);
+  const active = orders.find((o) => (o.status === "active" || o.status === "approved") && o.uuid && UUID_RE.test(String(o.uuid).toLowerCase()));
+  if (active) {
+    const res = new Response(null, { status: 302, headers: { Location: "/" + String(active.uuid).toLowerCase(), "Cache-Control": "no-store" } });
+    res.headers.set("Set-Cookie", myOrdersCookie(orders.map((o) => o.id)));
+    return res;
+  }
+  const pending = orders.find((o) => o.status === "pending");
+  const body = pending
+    ? '<section style="text-align:center;padding:40px 24px"><div style="font-size:40px" aria-hidden="true">\u23F3</div><h2>订单待确认</h2><p><small>商家确认收款开通后，刷新本页即可进入我的流量页查看节点。</small></p><p><a href="/order/' + escapeHTML(pending.id) + '"><button type="button">查看订单</button></a> <a href="/dashboard/orders"><button type="button" class="secondary">我的订单</button></a></p></section>'
+    : empty;
+  const res = simplePage("我的订阅节点", body);
+  res.headers.set("Set-Cookie", myOrdersCookie(orders.map((o) => o.id)));
+  return res;
+}
+__name(renderMySubscription, "renderMySubscription");
 async function handlePublic(request, env, cfg, url, parts) {
   if (parts[1] === "payment-qr") {
     if (parts.length !== 3 || !["alipay.jpg", "wechat.jpg"].includes(parts[2])) return response("Not found", 404);
@@ -1101,33 +1395,25 @@ __name(paymentQrResponse, "paymentQrResponse");
 function renderBuyPage(cfg, url) {
   const e = escapeHTML;
   const countries = nodeCountries(cfg.nodes);
-  if (!countries.length) return simplePage("\u8D2D\u4E70\u6D41\u91CF", `<section><p>\u6682\u65E0\u53EF\u9009\u56FD\u5BB6\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002</p></section>`);
-  const planIndex = url.searchParams.has("plan") ? Number(url.searchParams.get("plan")) : -1;
+  if (!countries.length) return simplePage("购买流量", `<section><div class="empty-state"><div class="empty-state-icon" aria-hidden="true">📭</div><h2>暂无可选国家</h2><p><small>请稍后再试。</small></p></div></section>`);
+  const planIndex = url.searchParams.has("plan") ? Number(url.searchParams.get("plan")) : 0;
+  const selectedPlan = Number.isInteger(planIndex) && cfg.plans[planIndex] ? planIndex : 0;
   const countryCode = String(url.searchParams.get("country") || "").trim().toUpperCase();
-  const plan = Number.isInteger(planIndex) ? cfg.plans[planIndex] : void 0;
-  const country = countries.find((c) => c.code === countryCode) || null;
-  if (plan && country) {
-    const qr = `<div class="qr-grid" aria-label="\u9009\u62E9\u652F\u4ED8\u65B9\u5F0F">
-      <article class="qr-card"><h2>\u652F\u4ED8\u5B9D</h2><img src="/payment-qr/alipay.jpg" alt="\u652F\u4ED8\u5B9D\u6536\u6B3E\u7801"></article>
-      <article class="qr-card"><h2>\u5FAE\u4FE1\u652F\u4ED8</h2><img src="/payment-qr/wechat.jpg" alt="\u5FAE\u4FE1\u652F\u4ED8\u6536\u6B3E\u7801"></article>
-    </div>` + (cfg.payQrUrl ? `<div class="qr qr-extra"><h2>\u5907\u7528\u6536\u6B3E\u7801</h2><img src="${e(cfg.payQrUrl)}" alt="\u5907\u7528\u6536\u6B3E\u7801"></div>` : "");
-    const turnstile = cfg.turnstileSiteKey ? `<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer><\/script><div class="cf-turnstile" data-sitekey="${e(cfg.turnstileSiteKey)}"></div>` : "";
-    return simplePage(
-      "\u4ED8\u6B3E",
-      `<section><p>\u5957\u9910\uFF1A${e(plan.label)} \xB7 ${plan.traffic_gb}G / ${plan.days}\u5929<br>\u56FD\u5BB6\uFF1A${e(country.label)}<br>\u5E94\u4ED8\u91D1\u989D\uFF1A<strong>\xA5${plan.price_cny}</strong></p><p><small>\u8BF7\u6309\u4E0A\u65B9\u91D1\u989D\u4ED8\u6B3E\u3002\u6D41\u91CF\u4E0E\u6709\u6548\u671F\u81EA\u5546\u5BB6\u786E\u8BA4\u5F00\u901A\u65F6\u8D77\u7B97\u3002</small></p>${qr}
-    <form method="post" action="/buy/order"><input type="hidden" name="plan" value="${cfg.plans.indexOf(plan)}"><input type="hidden" name="country" value="${country.code}">
-    <label>\u4EA4\u6613\u5355\u53F7\uFF08\u53EF\u9009\uFF0C\u586B\u5FAE\u4FE1/\u652F\u4ED8\u5B9D\u4ED8\u6B3E\u540E\u7684\u5355\u53F7\u65B9\u4FBF\u6838\u5BF9\uFF09<input name="buyer_txn" maxlength="128" autocomplete="off"></label>
-    ${turnstile}
-    <button type="submit">\u6211\u5DF2\u4ED8\u6B3E</button></form><p><a href="/buy">\u91CD\u65B0\u9009\u62E9</a></p></section>`,
-      "'self' https:",
-      turnstile ? "script-src https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com" : ""
-    );
-  }
-  const planOptions = cfg.plans.map((p, i) => `<label><input type="radio" name="plan" value="${i}"${i === 0 ? " checked" : ""}> ${e(p.label)} \xB7 ${p.traffic_gb}G / ${p.days}\u5929 \xB7 \xA5${p.price_cny}</label>`).join("");
-  const countryOptions = countries.map((c) => `<option value="${c.code}">${e(c.label)}</option>`).join("");
-  return simplePage("\u8D2D\u4E70\u6D41\u91CF", `<section><form method="get" action="/buy"><p>\u9009\u62E9\u5957\u9910\uFF1A</p>${planOptions}
-  <label>\u56FD\u5BB6<select name="country">${countryOptions}</select></label>
-  <button type="submit">\u67E5\u770B\u6536\u6B3E\u7801</button></form><p><small>\u6D41\u91CF\u4E0E\u6709\u6548\u671F\u81EA\u5546\u5BB6\u786E\u8BA4\u5F00\u901A\u65F6\u8D77\u7B97\uFF1B\u56FD\u5BB6\u4E0D\u52A0\u4EF7\u3002</small></p></section>`);
+  const selectedCountry = countries.some((c) => c.code === countryCode) ? countryCode : countries[0].code;
+  const planTags = ["⚡体验卡","🎬流媒体","🤖AI解锁","⭐推荐 🎬流媒体+🤖AI","⚡高速大流量","📅长效优惠","👑全年高速"];
+  const planOptions = cfg.plans.map((p, i) => `<label class="plan-card${i === 3 ? " plan-card--hot" : ""}">${i === 3 ? '<span class="plan-badge">⭐ 最受欢迎</span>' : ""}<input type="radio" name="plan" value="${i}"${i === selectedPlan ? " checked" : ""}><span> ${e(p.label)} · ${p.traffic_gb}G / ${p.days}天 · ¥${p.price_cny}<br><small class="plan-tag">${planTags[i] || "⚡高速线路"}</small></span></label>`).join("");
+  const countryOptions = countries.map((c) => `<option value="${c.code}"${c.code === selectedCountry ? " selected" : ""}>${e(c.label)}</option>`).join("");
+  const qr = `<div class="qr-grid" aria-label="选择支付方式">
+      <article class="qr-card"><h2>支付宝</h2><img src="/payment-qr/alipay.jpg" alt="支付宝收款码"></article>
+      <article class="qr-card"><h2>微信支付</h2><img src="/payment-qr/wechat.jpg" alt="微信支付收款码"></article>
+    </div>` + (cfg.payQrUrl ? `<div class="qr qr-extra"><h2>备用收款码</h2><img src="${e(cfg.payQrUrl)}" alt="备用收款码"></div>` : "");
+  const turnstile = cfg.turnstileSiteKey ? `<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer><\/script><div class="cf-turnstile" data-sitekey="${e(cfg.turnstileSiteKey)}"></div>` : "";
+  return simplePage("购买流量", `<ol class="steps" aria-label="购买步骤"><li aria-current="step">1. 选套餐</li><li>2. 扫码付款</li><li>3. 填写单号</li><li>4. 等待开通</li></ol><div class="trust-grid" aria-label="服务保障"><div class="trust-item"><span class="trust-icon" aria-hidden="true">🚀</span><span><strong>即时开通</strong><small>付款提交单号，商家确认后快速开通</small></span></div><div class="trust-item"><span class="trust-icon" aria-hidden="true">🎬</span><span><strong>流媒体解锁</strong><small>Netflix / YouTube 等流媒体流畅观看</small></span></div><div class="trust-item"><span class="trust-icon" aria-hidden="true">🤖</span><span><strong>AI 解锁</strong><small>ChatGPT 等 AI 服务稳定访问</small></span></div><div class="trust-item"><span class="trust-icon" aria-hidden="true">🛡️</span><span><strong>售后保障</strong><small>节点异常可联系商家处理，国家不加价</small></span></div></div><section><form method="post" action="/buy/order"><p>选择套餐：</p><div class="plan-grid">${planOptions}</div>
+  <label>国家<select name="country">${countryOptions}</select></label>
+  <p><small>请按所选套餐金额扫码付款。流量与有效期自商家确认开通时起算；国家不加价。</small></p>${qr}
+  <label>交易单号（必填，填微信/支付宝付款后的单号方便核对）<input name="buyer_txn" maxlength="128" autocomplete="off" required placeholder="填写微信/支付宝付款后的单号"></label>
+  ${turnstile}
+  <button type="submit">我已付款，提交订单</button></form></section>`, "'self' https:", turnstile ? "script-src https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com" : "");
 }
 __name(renderBuyPage, "renderBuyPage");
 async function createOrderEndpoint(request, cfg, db, url) {
@@ -1143,20 +1429,24 @@ async function createOrderEndpoint(request, cfg, db, url) {
   const plan = Number.isInteger(planIndex) ? cfg.plans[planIndex] : void 0;
   if (!plan) throw new PublicError("Invalid plan", 400);
   if (!nodeCountries(cfg.nodes).some((c) => c.code === country)) throw new PublicError("Invalid country", 400);
+  if (!buyerTxn) throw new PublicError("请填写交易单号（微信/支付宝付款后的单号）", 400);
   try {
     await checkRateLimit(db, "buy:" + clientIP(request), cfg.orderLimit, cfg.orderWindowMs);
   } catch (error) {
     if (error instanceof PublicError && error.status === 429) throw error;
   }
   if (cfg.turnstileSecretKey) await verifyTurnstile(cfg, String(form.get("cf-turnstile-response") || ""));
-  if (buyerTxn) { const dup = await db.prepare("SELECT id FROM orders WHERE buyer_txn = ? LIMIT 1").bind(buyerTxn).first(); if (dup) throw new PublicError("该交易单号已提交过订单，请勿重复下单", 409); }
+  { const dup = await db.prepare("SELECT id FROM orders WHERE buyer_txn = ? LIMIT 1").bind(buyerTxn).first(); if (dup) throw new PublicError("该交易单号已提交过订单，请勿重复下单", 409); }
   let id;
   try {
     id = await createOrderRow(db, plan, country, buyerTxn);
   } catch (error) {
     throw storageError(error);
   }
-  return redirect303("/order/" + id);
+  const res = redirect303("/order/" + id);
+  const ids = [id, ...parseMyOrders(request).filter((x) => x !== id)].slice(0, 20);
+  res.headers.set("Set-Cookie", myOrdersCookie(ids));
+  return res;
 }
 __name(createOrderEndpoint, "createOrderEndpoint");
 async function verifyTurnstile(cfg, token) {
@@ -1193,25 +1483,42 @@ async function renderOrderPage(request, cfg, db, url, orderId) {
     throw storageError(error);
   }
   if (!order) return response("Not found", 404);
-  const head = `<section><p>\u8BA2\u5355\u53F7\uFF1A${e(order.id)}<br>\u5957\u9910\uFF1A${e(order.plan_label)} \xB7 ${order.traffic_gb}G / ${order.days}\u5929<br>\u56FD\u5BB6\uFF1A${e(countryLabel(order.country))}<br>\u91D1\u989D\uFF1A\xA5${order.amount_cny}${order.buyer_txn ? "<br>\u4EA4\u6613\u5355\u53F7\uFF1A" + e(order.buyer_txn) : ""}<br>\u4E0B\u5355\u65F6\u95F4\uFF1A${e(new Date(order.created_ms).toISOString())}</p>`;
+  const head = `<section><dl class="kv-grid">
+      <div><dt>订单号</dt><dd>${e(order.id)}</dd></div>
+      <div><dt>套餐</dt><dd>${e(order.plan_label)} · ${order.traffic_gb}G / ${order.days}天</dd></div>
+      <div><dt>国家</dt><dd>${e(countryLabel(order.country))}</dd></div>
+      <div><dt>金额</dt><dd>¥${order.amount_cny}</dd></div>
+      ${order.buyer_txn ? `<div><dt>交易单号</dt><dd>${e(order.buyer_txn)}</dd></div>` : ""}
+      <div><dt>下单时间</dt><dd>${e(formatBeijing(order.created_ms))}</dd></div>
+    </dl></section>`;
   if (order.status === "pending")
-    return simplePage("\u8BA2\u5355\u5F85\u786E\u8BA4", head + `<p><strong>\u7B49\u5F85\u5546\u5BB6\u786E\u8BA4\u6536\u6B3E\u3002</strong></p><p><small>\u8BF7\u4FDD\u7559\u6B64\u9875\u9762\uFF1B\u5546\u5BB6\u786E\u8BA4\u540E\u5237\u65B0\u5373\u53EF\u770B\u5230\u76F4\u63A5\u8282\u70B9\u3002</small></p></section>`);
+    return simplePage("订单待确认", head + `<section><div class="empty-state"><div class="empty-state-icon" aria-hidden="true">⏳</div><h2>等待商家确认收款</h2><p><small>请保留此页面，页面每 10 秒自动刷新；商家确认后将自动显示直接节点，无需手动刷新。</small></p></div></section>`, "'none'", "", "", '<meta http-equiv="refresh" content="10">');
   if (order.status === "rejected")
-    return simplePage("\u8BA2\u5355\u672A\u901A\u8FC7", head + `<p><strong>\u8BA2\u5355\u672A\u901A\u8FC7\u5BA1\u6838\u3002</strong></p><p><small>\u5982\u6709\u7591\u95EE\u8BF7\u8054\u7CFB\u5546\u5BB6\u3002</small></p></section>`);
+    return simplePage("订单未通过", head + `<section><div class="empty-state"><div class="empty-state-icon" aria-hidden="true">❌</div><h2>订单未通过审核</h2><p><small>如有疑问请联系商家。</small></p></div></section>`);
   let account = null;
   try {
     account = order.uuid ? await resolveAccount(db, cfg, order.uuid) : null;
   } catch (error) {
     throw storageError(error);
   }
-  if (!account) return simplePage("\u8BA2\u5355\u5DF2\u5F00\u901A", head + `<p>\u8D26\u53F7\u672A\u627E\u5230\uFF0C\u8BF7\u8054\u7CFB\u5546\u5BB6\u3002</p></section>`);
+  if (!account) return simplePage("订单已开通", head + `<section><div class="empty-state"><div class="empty-state-icon" aria-hidden="true">⚠️</div><h2>账号未找到</h2><p><small>请联系商家处理。</small></p></div></section>`);
   const usage = accountUsage(account);
-  const rcfg = effectiveConfig(cfg, account);
-  const nodes = withDisplayNames(directNodes(rcfg, rcfg.nodes), usage);
-  const health = await getNodeHealth(db, cfg, rcfg.nodes);
-  const nodeLinks = nodes.map((n) => `<label>${e(n.name)} \xB7 \u8282\u70B9</label><input readonly value="${e(vlessURI(rcfg, url.hostname, n))}">${healthLine(health.get(nodeHealthKey(n)), { showMs: false })}`).join("");
-  return simplePage("\u8BA2\u5355\u5DF2\u5F00\u901A", head + `<p><strong>\u5DF2\u5F00\u901A\uFF1A</strong>\u5269\u4F59 ${(usage.remaining / GIB).toFixed(2)}G / \u5171 ${(usage.total / GIB).toFixed(2)}G \xB7 \u5230\u671F ${e(new Date(account.expires).toISOString().slice(0, 10))}</p>
-  ${nodeLinks || "<p>\u8BE5\u56FD\u5BB6\u6682\u65E0\u53EF\u7528\u8282\u70B9\uFF0C\u8BF7\u8054\u7CFB\u5546\u5BB6\u3002</p>"}</section>`);
+  const view = await singleNodeView(db, cfg, account);
+  const rcfg = view.rcfg;
+  const nodes = view.nodes;
+  const health = await getNodeHealth(db, cfg, nodes);
+  const nodeLinks = nodes.map((n) => { const uri = vlessURI(rcfg, url.hostname, n); return `<label>${e(n.name)}</label>${nodeQrCard(n.name, uri)}<input readonly value="${e(uri)}">${healthLine(health.get(nodeHealthKey(n)), { showMs: false })}`; }).join("");
+  return simplePage("订单已开通", head + `<section>
+    <div class="empty-state" style="padding:20px 0"><div class="empty-state-icon" aria-hidden="true" style="background:var(--success-soft);color:var(--success)">✓</div><h2 style="color:var(--success-fg)">已开通</h2></div>
+    <dl class="kv-grid" style="margin:0 0 18px">
+      <div><dt>剩余流量</dt><dd class="big">${(usage.remaining / GIB).toFixed(2)} GB</dd><dd class="sub">共 ${(usage.total / GIB).toFixed(2)} GB</dd></div>
+      <div><dt>到期时间</dt><dd class="big">${e(new Date(account.expires).toISOString().slice(0, 10))}</dd><dd class="sub">剩余 ${usage.remainingDays.toFixed(0)} 天</dd></div>
+    </dl>
+    <p><a class="btn" href="/${e(order.uuid)}">我的流量页</a> <small style="margin-left:8px">请收藏此链接，可查看用量、复制节点与申请轮换节点。</small></p>
+    <p><small>当前节点 1 条，剩余备用节点 ${rcfg.nodeRemaining ?? 0} 条。轮换时同时更换 UUID，旧节点链接彻底作废，请使用新节点。</small></p>
+    ${nodeLinks || "<p>该国家暂无可用节点，请联系商家。</p>"}
+    ${(rcfg.nodeRemaining ?? 0) > 0 ? `<form method="post" action="/${e(order.uuid)}/rotate-node" style="margin-top:14px"><button type="submit">申请轮换节点</button></form>` : "<p><small>备用节点已用完，请联系商家。</small></p>"}
+  </section>`);
 }
 __name(renderOrderPage, "renderOrderPage");
 async function adminSessionToken(cfg) {
@@ -1236,9 +1543,9 @@ async function requireAdmin(request, cfg, form) {
 }
 __name(requireAdmin, "requireAdmin");
 function renderAdminLogin() {
-  return simplePage("\u7BA1\u7406\u5458\u767B\u5F55", `<section><form method="post" action="login">
-  <label>\u7BA1\u7406\u5458\u5BC6\u7801<input type="password" name="password" autocomplete="current-password"></label>
-  <button type="submit">\u767B\u5F55</button></form></section>`);
+  return simplePage("\u7BA1\u7406\u5458\u767B\u5F55", `<section style="max-width:420px;margin:40px auto"><form method="post" action="login">
+  <label>\u7BA1\u7406\u5458\u5BC6\u7801<input type="password" name="password" autocomplete="current-password" required></label>
+  <button type="submit" style="margin-top:16px;width:100%">\u767B\u5F55</button></form></section>`);
 }
 __name(renderAdminLogin, "renderAdminLogin");
 async function adminLogin(request, cfg, url, db) {
@@ -1268,30 +1575,22 @@ async function handleAdmin(request, env, cfg, url, parts) {
     if (request.method === "GET" && !await adminAuthed(request, cfg))
       return redirect303("/" + cfg.uuid + "/admin/login");
   }
-  if (sub === "users" && parts.length === 4) {
-    if (request.method === "GET") {
-      let rows;
-      try {
-        ({ results: rows } = await db.prepare("SELECT uuid, total_bytes, used_bytes, expires_ms, country, status, created_ms FROM users ORDER BY created_ms DESC").bind().all());
-      } catch (error) {
-        throw storageError(error);
-      }
-      return renderAdminUsers(rows || [], db, cfg);
-    }
-    if (request.method === "POST") return adminUserAction(request, db, cfg, url);
-    return response("Method not allowed", 405, void 0, { Allow: "GET, POST" });
+  if ((sub === "users" || sub === "orders") && parts.length === 5) {
+    if (request.method !== "GET") return response("Method not allowed", 405, void 0, { Allow: "GET" });
+    return sub === "users" ? renderAdminUserDetail(db, cfg, parts[4]) : renderAdminOrderDetail(db, cfg, parts[4]);
   }
-  if (sub === "orders" && parts.length === 4) {
+  if ((sub === "users" || sub === "orders") && parts.length === 4) {
     if (request.method === "GET") {
-      let rows;
+      let userRows, orderRows;
       try {
-        ({ results: rows } = await db.prepare("SELECT id, plan_label, traffic_gb, days, price_cny, amount_cny, country, status, buyer_txn, created_ms, activated_ms, uuid FROM orders ORDER BY created_ms DESC").bind().all());
+        ({ results: userRows } = await db.prepare("SELECT uuid, total_bytes, used_bytes, expires_ms, country, status, created_ms, note FROM users ORDER BY created_ms DESC").bind().all());
+        ({ results: orderRows } = await db.prepare("SELECT id, plan_label, traffic_gb, days, price_cny, amount_cny, country, status, buyer_txn, created_ms, activated_ms, uuid FROM orders ORDER BY created_ms DESC").bind().all());
       } catch (error) {
         throw storageError(error);
       }
-      return renderAdminOrders(rows || [], url.pathname, cfg);
+      return renderAdminUsersOrders(userRows || [], orderRows || [], db, cfg, "/" + cfg.uuid + "/admin/orders");
     }
-    if (request.method === "POST") return adminOrderAction(request, db, cfg, url);
+    if (request.method === "POST") return sub === "users" ? adminUserAction(request, db, cfg, url) : adminOrderAction(request, db, cfg, url);
     return response("Method not allowed", 405, void 0, { Allow: "GET, POST" });
   }
   if (sub === "nodes" && parts.length === 4) {
@@ -1313,7 +1612,12 @@ async function handleAdmin(request, env, cfg, url, parts) {
   return response("Not found", 404);
 }
 __name(handleAdmin, "handleAdmin");
-async function renderAdminUsers(rows, db, cfg) {
+function statusLabel(status) {
+  return { pending: "待处理", active: "正常", rejected: "已拒绝", disabled: "已停用", approved: "已开通" }[String(status || "")] || String(status || "");
+}
+__name(statusLabel, "statusLabel");
+async function adminUsersSection(rows, db, cfg, orderRows = []) {
+  const orderCounts = {}; for (const o of orderRows || []) if (o.uuid) orderCounts[o.uuid] = (orderCounts[o.uuid] || 0) + 1;
   const e = escapeHTML;
   const enriched = [];
   for (const r of rows) {
@@ -1322,29 +1626,140 @@ async function renderAdminUsers(rows, db, cfg) {
     const ipChanged = !!(binding && binding.first_country && binding.last_country && binding.first_country !== binding.last_country);
     enriched.push({ ...r, spike, ipChanged, binding });
   }
-  const body = enriched.length ? `<section class="admin-section"><h2>\u5BA2\u6237\u5217\u8868</h2><div class="table-wrap" role="region" tabindex="0" aria-label="\u6570\u636E\u8868\u683C\uFF0C\u53EF\u6A2A\u5411\u6EDA\u52A8"><table><tr><th>UUID</th><th>\u56FD\u5BB6</th><th>\u989D\u5EA6</th><th>\u5DF2\u7528</th><th>\u5269\u4F59</th><th>\u5230\u671F</th><th>\u72B6\u6001</th><th>\u63D0\u9192</th><th>\u64CD\u4F5C</th></tr>${enriched.map((r) => {
+  const activeCount = enriched.filter((r) => r.status === "active").length;
+  const body = enriched.length ? `<section class="admin-section"><h2>客户列表</h2><p class="admin-section-meta">共 ${enriched.length} 位 · 正常 ${activeCount} 位 · 表格可横向滚动，点「详情」打开新页面看完整信息</p><div class="table-wrap" role="region" tabindex="0" aria-label="客户列表，可横向滚动"><table class="admin-users-table"><thead><tr><th>UUID</th><th>国家</th><th>备注</th><th>订单数</th><th>额度</th><th>已用</th><th>剩余</th><th>到期</th><th>状态</th><th>提醒</th><th>操作</th></tr></thead><tbody>${enriched.map((r) => {
     const total = Number(r.total_bytes), used = Number(r.used_bytes ?? 0);
     const prefix = String(r.uuid).slice(0, 12);
     const warn = [];
-    if (r.spike) warn.push("\u7528\u91CF\u6FC0\u589E");
-    if (r.ipChanged) warn.push("IP/\u5730\u533A\u53D8\u5316" + (r.binding ? `\uFF08${e(r.binding.first_country || "?")}\u2192${e(r.binding.last_country || "?")}\uFF09` : ""));
-    const action = r.status === "active" ? `<form method="post" action="users" style="display:inline"><input type="hidden" name="prefix" value="${e(prefix)}"><input type="hidden" name="action" value="rotate"><button type="submit">\u8F6E\u6362UUID</button></form> <form method="post" action="users" style="display:inline"><input type="hidden" name="prefix" value="${e(prefix)}"><input type="hidden" name="action" value="disable"><button type="submit">\u505C\u7528</button></form>` : `<form method="post" action="users" style="display:inline"><input type="hidden" name="prefix" value="${e(prefix)}"><input type="hidden" name="action" value="enable"><button type="submit">\u542F\u7528</button></form>`;
-    return `<tr><td>${e(String(r.uuid).slice(0, 8))}\u2026</td><td>${e(countryLabel(r.country))}</td><td>${(total / GIB).toFixed(2)}G</td><td>${(used / GIB).toFixed(2)}G</td><td>${(Math.max(0, total - used) / GIB).toFixed(2)}G</td><td>${e(new Date(Number(r.expires_ms)).toISOString().slice(0, 10))}</td><td>${e(r.status)}</td><td>${e(warn.join("\uFF1B"))}</td><td>${action}</td></tr>`;
-  }).join("")}</table></div></section>` : `<section class="admin-section"><p>\u6682\u65E0\u7528\u6237\u3002</p></section>`;
-  const active = enriched.filter((r) => r.status === "active").length;
+    if (r.spike) warn.push("用量激增");
+    if (r.ipChanged) warn.push("IP/地区变化" + (r.binding ? `（${r.binding.first_country || "?"}→${r.binding.last_country || "?"}）` : ""));
+    const action = r.status === "active"
+      ? `<form method="post" action="users" style="display:inline"><input type="hidden" name="prefix" value="${e(prefix)}"><input type="hidden" name="action" value="rotate"><button type="submit">轮换 UUID</button></form> <form method="post" action="users" style="display:inline"><input type="hidden" name="prefix" value="${e(prefix)}"><input type="hidden" name="action" value="disable"><button type="submit" class="secondary">停用</button></form>`
+      : `<form method="post" action="users" style="display:inline"><input type="hidden" name="prefix" value="${e(prefix)}"><input type="hidden" name="action" value="enable"><button type="submit">启用</button></form>`;
+    return `<tr><td><code>${e(r.uuid)}</code></td><td>${e(countryLabel(r.country))}</td><td class="wrap">${e(r.note || "")}</td><td>${orderCounts[r.uuid] || 0}</td><td>${Number((total / GIB).toFixed(2))}G</td><td>${Number((used / GIB).toFixed(2))}G</td><td>${Number((Math.max(0, total - used) / GIB).toFixed(2))}G</td><td>${e(new Date(Number(r.expires_ms)).toISOString().slice(0, 10))}</td><td>${e(statusLabel(r.status))}</td><td>${e(warn.join("；"))}</td><td class="actions"><a class="detail-link" href="users/${e(r.uuid)}">详情</a> ${action}</td></tr>`;
+  }).join("")}</tbody></table></div></section>`
+    : `<section class="admin-section"><h2>客户列表</h2><p>暂无用户。</p></section>`;
   const remaining = enriched.reduce((sum, r) => sum + Math.max(0, Number(r.total_bytes) - Number(r.used_bytes ?? 0)), 0);
-  return adminPage("\u7528\u6237\u7BA1\u7406", "users", adminMetrics([["\u7528\u6237\u603B\u6570", enriched.length], ["\u6B63\u5E38\u7528\u6237", active], ["\u5269\u4F59\u603B\u6D41\u91CF", (remaining / GIB).toFixed(2) + " GB"]]) + body, cfg);
+  return { metrics: [["用户总数", enriched.length], ["正常用户", activeCount], ["剩余总流量", (remaining / GIB).toFixed(2) + " GB"]], body };
+}
+__name(adminUsersSection, "adminUsersSection");
+function adminOrdersSection(rows, path) {
+  const e = escapeHTML;
+  const pendingCount = rows.filter((r) => r.status === "pending").length;
+  const approvedCount = rows.filter((r) => r.status === "active").length;
+  const body = rows.length ? `<section class="admin-section"><h2>订单列表</h2><p class="admin-section-meta">共 ${rows.length} 单 · 待处理 ${pendingCount} 单 · 已开通 ${approvedCount} 单 · 表格可横向滚动，点「详情」打开新页面看完整信息</p><div class="table-wrap" role="region" tabindex="0" aria-label="订单列表，可横向滚动"><table class="admin-orders-table"><thead><tr><th>订单号</th><th>用户</th><th>套餐</th><th>国家</th><th>金额</th><th>交易单号</th><th>状态</th><th>下单时间</th><th>操作</th></tr></thead><tbody>${rows.map((r) => {
+    const action = r.status === "pending"
+      ? `<form method="post" action="${e(path)}" style="display:inline"><input type="hidden" name="id" value="${e(r.id)}"><input type="hidden" name="action" value="approve"><button type="submit">通过</button></form> <form method="post" action="${e(path)}" style="display:inline"><input type="hidden" name="id" value="${e(r.id)}"><input type="hidden" name="action" value="reject"><button type="submit" class="secondary">拒绝</button></form>`
+      : `<a href="/order/${e(r.id)}">客户订单页</a>`;
+    return `<tr><td><code>${e(r.id)}</code></td><td>${r.uuid ? `<a href="users/${e(r.uuid)}"><code>${e(r.uuid)}</code></a>` : "—"}</td><td>${e(r.plan_label)} · ${r.traffic_gb}G/${r.days}天</td><td>${e(countryLabel(r.country))}</td><td>¥${r.amount_cny}</td><td class="wrap">${e(r.buyer_txn || "")}</td><td>${e(statusLabel(r.status))}</td><td>${e(formatBeijing(r.created_ms))}</td><td class="actions"><a class="detail-link" href="orders/${e(r.id)}">详情</a> ${action}</td></tr>`;
+  }).join("")}</tbody></table></div></section>`
+    : `<section class="admin-section"><h2>订单列表</h2><p>暂无订单。</p></section>`;
+  const revenue = rows.filter((r) => r.status === "active" || r.status === "approved").reduce((sum, r) => sum + (Number(r.amount_cny) || 0), 0);
+  return { metrics: [["订单总数", rows.length], ["待处理", pendingCount], ["已开通", approvedCount], ["收入统计", "¥" + revenue.toFixed(2)]], body };
+}
+__name(adminOrdersSection, "adminOrdersSection");
+async function renderAdminUserDetail(db, cfg, uuidRaw) {
+  const e = escapeHTML;
+  const uuid = String(uuidRaw || "").trim().toLowerCase();
+  if (!UUID_RE.test(uuid)) return response("Not found", 404);
+  let user, orderRows;
+  try {
+    user = await db.prepare("SELECT uuid, total_bytes, used_bytes, expires_ms, country, status, created_ms, note FROM users WHERE uuid = ?").bind(uuid).first();
+    if (!user) return response("Not found", 404);
+    ({ results: orderRows } = await db.prepare("SELECT id, plan_label, traffic_gb, days, amount_cny, country, status, buyer_txn, created_ms, activated_ms, uuid FROM orders WHERE uuid = ? ORDER BY created_ms DESC").bind(uuid).all());
+  } catch (error) { throw storageError(error); }
+  const orders = orderRows || [];
+  const total = Number(user.total_bytes), used = Number(user.used_bytes ?? 0);
+  const prefix = uuid.slice(0, 12);
+  const binding = await getIpBinding(db, uuid);
+  const spike = await isUsageSpike(db, user, cfg.spikeThreshold, cfg.spikeWindowMs);
+  const warn = [];
+  if (spike) warn.push("用量激增");
+  if (binding && binding.first_country && binding.last_country && binding.first_country !== binding.last_country)
+    warn.push(`IP/地区变化（${binding.first_country}→${binding.last_country}）`);
+  const toggle = user.status === "active"
+    ? `<form method="post" action="../users" style="display:inline"><input type="hidden" name="prefix" value="${e(prefix)}"><input type="hidden" name="action" value="disable"><button type="submit" class="secondary">停用</button></form>`
+    : `<form method="post" action="../users" style="display:inline"><input type="hidden" name="prefix" value="${e(prefix)}"><input type="hidden" name="action" value="enable"><button type="submit">启用</button></form>`;
+  const ordersHtml = orders.length
+    ? `<div class="table-wrap" role="region" tabindex="0" aria-label="该客户订单，可横向滚动"><table class="admin-orders-table"><thead><tr><th>订单号</th><th>套餐</th><th>国家</th><th>金额</th><th>交易单号</th><th>状态</th><th>下单时间</th><th>操作</th></tr></thead><tbody>${orders.map((o) => `<tr><td><code>${e(o.id)}</code></td><td>${e(o.plan_label)} · ${o.traffic_gb}G/${o.days}天</td><td>${e(countryLabel(o.country))}</td><td>¥${o.amount_cny}</td><td class="wrap">${e(o.buyer_txn || "")}</td><td>${e(statusLabel(o.status))}</td><td>${e(formatBeijing(o.created_ms))}</td><td class="actions"><a class="detail-link" href="../orders/${e(o.id)}">详情</a></td></tr>`).join("")}</tbody></table></div>`
+    : "<p>暂无关联订单。</p>";
+  const body = `<a class="back-link" href="../users">← 返回用户与订单</a>
+  <section class="admin-section"><h2>客户完整信息</h2><dl class="kv-grid">
+    <div><dt>UUID</dt><dd><code>${e(uuid)}</code></dd></div>
+    <div><dt>状态</dt><dd>${e(statusLabel(user.status))}</dd></div>
+    <div><dt>国家</dt><dd>${e(countryLabel(user.country))}（${e(user.country || "")}）</dd></div>
+    <div><dt>备注</dt><dd>${e(user.note || "—")}</dd></div>
+    <div><dt>总流量</dt><dd class="big">${(total / GIB).toFixed(2)} GB</dd><dd class="sub">${total} 字节</dd></div>
+    <div><dt>已用流量</dt><dd class="big">${(used / GIB).toFixed(2)} GB</dd><dd class="sub">${used} 字节</dd></div>
+    <div><dt>剩余流量</dt><dd class="big">${(Math.max(0, total - used) / GIB).toFixed(2)} GB</dd></div>
+    <div><dt>到期时间</dt><dd>${e(formatBeijing(user.expires_ms))}</dd></div>
+    <div><dt>创建时间</dt><dd>${user.created_ms ? e(formatBeijing(user.created_ms)) : "—"}</dd></div>
+    <div><dt>订单数</dt><dd>${orders.length}</dd></div>
+    <div><dt>首次 IP / 地区</dt><dd>${e(binding?.first_ip || "—")} / ${e(binding?.first_country || "—")}</dd></div>
+    <div><dt>最近 IP / 地区</dt><dd>${e(binding?.last_ip || "—")} / ${e(binding?.last_country || "—")}</dd></div>
+    <div><dt>提醒</dt><dd>${e(warn.join("；") || "无")}</dd></div>
+  </dl>
+  <div class="detail-actions"><a class="btn" href="/${e(uuid)}">打开客户节点页</a>
+    <form method="post" action="../users" style="display:inline"><input type="hidden" name="prefix" value="${e(prefix)}"><input type="hidden" name="action" value="rotate"><button type="submit">轮换 UUID</button></form>
+    ${toggle}</div></section>
+  <section class="admin-section"><h2>客服调整</h2>
+    <form class="detail-form" method="post" action="../users"><input type="hidden" name="prefix" value="${e(prefix)}"><input type="hidden" name="action" value="service">
+    <label>加流量 GB<input name="add_gb" type="number" step="any" min="0" placeholder="0"></label>
+    <label>延期天数<input name="add_days" type="number" step="1" min="0" placeholder="0"></label>
+    <label>国家代码<input name="country" value="${e(user.country || "")}" placeholder="US" maxlength="20"></label>
+    <label>备注<input name="note" value="${e(user.note || "")}" maxlength="200"></label>
+    <p style="margin-top:16px"><button type="submit">保存调整</button></p></form></section>
+  <section class="admin-section"><h2>关联订单</h2>${ordersHtml}</section>
+  <section class="admin-section danger-zone"><h2>删除客户</h2><p><small>删除后该客户节点立即失效，关联订单记录保留。</small></p>
+    <form method="post" action="../users"><input type="hidden" name="prefix" value="${e(prefix)}"><input type="hidden" name="action" value="delete"><button type="submit" class="danger">确认删除该用户</button></form></section>`;
+  return adminPage("客户详情", "users", body, cfg);
+}
+__name(renderAdminUserDetail, "renderAdminUserDetail");
+async function renderAdminOrderDetail(db, cfg, orderId) {
+  const e = escapeHTML;
+  let order;
+  try { order = await getOrder(db, String(orderId || "").trim()); } catch (error) { throw storageError(error); }
+  if (!order) return response("Not found", 404);
+  const orderPath = "/" + cfg.uuid + "/admin/orders";
+  const decide = order.status === "pending"
+    ? `<form method="post" action="${e(orderPath)}" style="display:inline"><input type="hidden" name="id" value="${e(order.id)}"><input type="hidden" name="action" value="approve"><button type="submit">通过并开通</button></form>
+       <form method="post" action="${e(orderPath)}" style="display:inline"><input type="hidden" name="id" value="${e(order.id)}"><input type="hidden" name="action" value="reject"><button type="submit" class="secondary">拒绝</button></form>`
+    : "";
+  const body = `<a class="back-link" href="../orders">← 返回用户与订单</a>
+  <section class="admin-section"><h2>订单完整信息</h2><dl class="kv-grid">
+    <div><dt>订单号</dt><dd><code>${e(order.id)}</code></dd></div>
+    <div><dt>状态</dt><dd>${e(statusLabel(order.status))}</dd></div>
+    <div><dt>套餐</dt><dd>${e(order.plan_label)} · ${order.traffic_gb}G / ${order.days}天</dd></div>
+    <div><dt>国家</dt><dd>${e(countryLabel(order.country))}（${e(order.country || "")}）</dd></div>
+    <div><dt>套餐价</dt><dd>¥${order.price_cny}</dd></div>
+    <div><dt>应付金额</dt><dd class="big">¥${order.amount_cny}</dd></div>
+    <div><dt>交易单号</dt><dd>${e(order.buyer_txn || "—")}</dd></div>
+    <div><dt>下单时间</dt><dd>${e(formatBeijing(order.created_ms))}</dd></div>
+    <div><dt>开通时间</dt><dd>${order.activated_ms ? e(formatBeijing(order.activated_ms)) : "—"}</dd></div>
+    <div><dt>用户 UUID</dt><dd>${order.uuid ? `<code>${e(order.uuid)}</code>` : "—"}</dd></div>
+  </dl>
+  <div class="detail-actions"><a class="btn" href="/order/${e(order.id)}">打开客户订单页</a>
+    ${order.uuid ? `<a class="btn secondary" href="../users/${e(order.uuid)}">客户详情</a><a class="btn secondary" href="/${e(order.uuid)}">客户节点页</a>` : ""}
+    ${decide}</div></section>
+  <section class="admin-section danger-zone"><h2>删除订单</h2><p><small>只删订单记录，不删除已开通的客户账号。</small></p>
+    <form method="post" action="${e(orderPath)}"><input type="hidden" name="id" value="${e(order.id)}"><input type="hidden" name="action" value="delete"><button type="submit" class="danger">确认删除该订单</button></form></section>`;
+  return adminPage("订单详情", "users", body, cfg);
+}
+__name(renderAdminOrderDetail, "renderAdminOrderDetail");
+async function renderAdminUsersOrders(userRows, orderRows, db, cfg, orderPath) {
+  const users = await adminUsersSection(userRows, db, cfg, orderRows);
+  const orders = adminOrdersSection(orderRows, orderPath);
+  return adminPage("\u7528\u6237\u4E0E\u8BA2\u5355", "users", adminMetrics([...users.metrics, ...orders.metrics]) + users.body + orders.body, cfg);
+}
+__name(renderAdminUsersOrders, "renderAdminUsersOrders");
+async function renderAdminUsers(rows, db, cfg) {
+  const section = await adminUsersSection(rows, db, cfg);
+  return adminPage("\u7528\u6237\u4E0E\u8BA2\u5355", "users", adminMetrics(section.metrics) + section.body, cfg);
 }
 __name(renderAdminUsers, "renderAdminUsers");
 function renderAdminOrders(rows, path, cfg) {
-  const e = escapeHTML;
-  const body = rows.length ? `<section class="admin-section"><h2>\u8BA2\u5355\u5217\u8868</h2><div class="table-wrap" role="region" tabindex="0" aria-label="\u6570\u636E\u8868\u683C\uFF0C\u53EF\u6A2A\u5411\u6EDA\u52A8"><table><tr><th>\u8BA2\u5355\u53F7</th><th>\u5957\u9910</th><th>\u56FD\u5BB6</th><th>\u91D1\u989D</th><th>\u4EA4\u6613\u5355\u53F7</th><th>\u72B6\u6001</th><th>\u4E0B\u5355\u65F6\u95F4</th><th>\u64CD\u4F5C</th></tr>${rows.map((r) => {
-    const action = r.status === "pending" ? `<form method="post" action="${e(path)}" style="display:inline"><input type="hidden" name="id" value="${e(r.id)}"><input type="hidden" name="action" value="approve"><button type="submit">\u901A\u8FC7</button></form> <form method="post" action="${e(path)}" style="display:inline"><input type="hidden" name="id" value="${e(r.id)}"><input type="hidden" name="action" value="reject"><button type="submit">\u62D2\u7EDD</button></form>` : `<a href="/order/${e(r.id)}">\u67E5\u770B</a>`;
-    return `<tr><td>${e(r.id)}</td><td>${e(r.plan_label)} \xB7 ${r.traffic_gb}G/${r.days}\u5929</td><td>${e(countryLabel(r.country))}</td><td>\xA5${r.amount_cny}</td><td>${e(r.buyer_txn || "")}</td><td>${e(r.status)}</td><td>${e(new Date(Number(r.created_ms)).toISOString().slice(0, 10))}</td><td>${action}</td></tr>`;
-  }).join("")}</table></div></section>` : `<section class="admin-section"><p>\u6682\u65E0\u8BA2\u5355\u3002</p></section>`;
-  const pending = rows.filter((r) => r.status === "pending").length;
-  const approved = rows.filter((r) => r.status === "active").length;
-  return adminPage("\u8BA2\u5355\u7BA1\u7406", "orders", adminMetrics([["\u8BA2\u5355\u603B\u6570", rows.length], ["\u5F85\u5904\u7406", pending], ["\u5DF2\u5F00\u901A", approved]]) + body, cfg);
+  const section = adminOrdersSection(rows, path);
+  return adminPage("\u7528\u6237\u4E0E\u8BA2\u5355", "users", adminMetrics(section.metrics) + section.body, cfg);
 }
 __name(renderAdminOrders, "renderAdminOrders");
 async function renderAdminNodes(db, cfg) {
@@ -1352,7 +1767,7 @@ async function renderAdminNodes(db, cfg) {
   const health = await getNodeHealth(db, cfg, cfg.nodes);
   const rows = cfg.nodes.map((n) => ({ node: n, row: health.get(nodeHealthKey(n)) }));
   const fresh = rows.filter((r) => r.row && Date.now() - Number(r.row.checked_ms) <= HEALTH_STALE_MS);
-  const body = `<section class="admin-section"><h2>\u8282\u70B9\u5065\u5EB7</h2><div class="table-wrap" role="region" tabindex="0" aria-label="\u6570\u636E\u8868\u683C\uFF0C\u53EF\u6A2A\u5411\u6EDA\u52A8"><table><tr><th>\u8282\u70B9</th><th>\u56FD\u5BB6</th><th>\u5065\u5EB7\u72B6\u6001</th></tr>${rows.map(({ node, row }) => `<tr><td>${e(node.name)}</td><td>${e(countryLabel(node.country))}</td><td>${healthLine(row, { counts: true })}</td></tr>`).join("")}</table></div></section>`;
+  const body = `<section class="admin-section"><h2>\u8282\u70B9\u5065\u5EB7</h2><div class="table-wrap" role="region" tabindex="0" aria-label="\u6570\u636E\u8868\u683C"><table class="admin-nodes-table"><tr><th>\u8282\u70B9</th><th>\u56FD\u5BB6</th><th>\u5065\u5EB7\u72B6\u6001</th></tr>${rows.map(({ node, row }) => `<tr><td>${e(node.name)}</td><td>${e(countryLabel(node.country))}</td><td>${healthLine(row, { counts: true })}</td></tr>`).join("")}</table></div></section>`;
   return adminPage("\u8282\u70B9\u5065\u5EB7", "nodes", adminMetrics([
     ["\u8282\u70B9\u603B\u6570", rows.length],
     ["24 \u5C0F\u65F6\u5185\u6B63\u5E38", fresh.filter((r) => r.row.status === "ok").length],
@@ -1362,7 +1777,7 @@ async function renderAdminNodes(db, cfg) {
 __name(renderAdminNodes, "renderAdminNodes");
 function renderAdminAudit(rows, cfg) {
   const e = escapeHTML;
-  const body = rows.length ? `<section class="admin-section"><h2>\u6700\u8FD1 100 \u6761\u8BB0\u5F55</h2><div class="table-wrap" role="region" tabindex="0" aria-label="\u6570\u636E\u8868\u683C\uFF0C\u53EF\u6A2A\u5411\u6EDA\u52A8"><table><tr><th>\u65F6\u95F4</th><th>\u4E8B\u4EF6</th><th>UUID</th><th>\u8BE6\u60C5</th><th>IP</th></tr>${rows.map((r) => `<tr><td>${e(new Date(Number(r.ts)).toISOString().slice(0, 19).replace("T", " "))}</td><td>${e(r.kind)}</td><td>${r.uuid ? e(String(r.uuid).slice(0, 8)) + "\u2026" : ""}</td><td>${e(r.detail || "")}</td><td>${e(r.ip || "")}</td></tr>`).join("")}</table></div></section>` : `<section class="admin-section"><p>\u6682\u65E0\u5BA1\u8BA1\u8BB0\u5F55\u3002</p></section>`;
+  const body = rows.length ? `<section class="admin-section"><h2>\u6700\u8FD1 100 \u6761\u8BB0\u5F55</h2><div class="table-wrap" role="region" tabindex="0" aria-label="\u6570\u636E\u8868\u683C"><table class="admin-audit-table"><tr><th>\u65F6\u95F4</th><th>\u4E8B\u4EF6</th><th>UUID</th><th>\u8BE6\u60C5</th><th>IP</th></tr>${rows.map((r) => `<tr><td>${e(new Date(Number(r.ts)).toISOString().slice(0, 19).replace("T", " "))}</td><td>${e(r.kind)}</td><td>${r.uuid ? "<code>" + e(r.uuid) + "</code>" : ""}</td><td class="wrap">${e(r.detail || "")}</td><td>${e(r.ip || "")}</td></tr>`).join("")}</table></div></section>` : `<section class="admin-section"><p>\u6682\u65E0\u5BA1\u8BA1\u8BB0\u5F55\u3002</p></section>`;
   return adminPage("\u5BA1\u8BA1\u65E5\u5FD7", "audit", adminMetrics([["\u8BB0\u5F55\u6570", rows.length], ["\u663E\u793A\u8303\u56F4", "\u6700\u8FD1 100 \u6761"]]) + body, cfg);
 }
 __name(renderAdminAudit, "renderAdminAudit");
@@ -1392,9 +1807,31 @@ async function adminUserAction(request, db, cfg, url) {
       return simplePage("UUID \u5DF2\u8F6E\u6362", `<section><p>\u7528\u6237 ${e(uuid.slice(0, 8))}\u2026 \u7684 UUID \u5DF2\u8F6E\u6362\uFF0C\u65E7 UUID \u7ACB\u5373\u5931\u6548\u3002</p>
       <label>\u65B0 UUID</label><input readonly value="${e(next)}">
       <label>\u65B0\u8282\u70B9\u9875</label><input readonly value="${e(url.origin + "/" + next)}"></section>
-      <p><small>\u8BF7\u628A\u65B0 UUID / \u8282\u70B9\u9875\u53D1\u7ED9\u4E70\u5BB6\u3002\u5237\u65B0\u6B64\u9875\u4F1A\u518D\u6B21\u8F6E\u6362\u3002</small></p><p><a href="users">\u8FD4\u56DE\u7528\u6237\u7BA1\u7406</a></p>`);
+      <p><small>\u8BF7\u628A\u65B0 UUID / \u8282\u70B9\u9875\u53D1\u7ED9\u4E70\u5BB6\u3002\u5237\u65B0\u6B64\u9875\u4F1A\u518D\u6B21\u8F6E\u6362\u3002</small></p><p><a href="users">\u8FD4\u56DE\u7528\u6237\u4E0E\u8BA2\u5355</a></p>`);
     }
-    if (action === "disable" || action === "enable") {
+    if (action === "service") {
+      const addGb = Number(form.get("add_gb") || 0);
+      const addDays = Number(form.get("add_days") || 0);
+      if (!Number.isFinite(addGb) || addGb < 0 || addGb > 100000) throw new PublicError("加流量 GB 无效", 400);
+      if (!Number.isInteger(addDays) || addDays < 0 || addDays > 36500) throw new PublicError("延期天数无效", 400);
+      const countryRaw = String(form.get("country") || "").trim();
+      const country = countryRaw ? resolveCountry(countryRaw).code : "";
+      if (countryRaw && !country) throw new PublicError("国家代码无效", 400);
+      const note = String(form.get("note") || "").trim().slice(0, 200);
+      const cur = await db.prepare("SELECT total_bytes, expires_ms, country FROM users WHERE uuid = ?").bind(uuid).first();
+      if (!cur) throw new PublicError("User not found", 404);
+      const newTotal = Math.max(0, Number(cur.total_bytes || 0) + Math.round(addGb * GIB));
+      const baseExpiry = Math.max(Number(cur.expires_ms || 0), addDays ? Date.now() : 0);
+      const newExpiry = addDays ? baseExpiry + addDays * 864e5 : Number(cur.expires_ms || 0);
+      await db.prepare("UPDATE users SET total_bytes = ?, expires_ms = ?, country = ?, note = ? WHERE uuid = ?").bind(newTotal, newExpiry, country || cur.country || "", note, uuid).first();
+      await auditLog(db, "service", uuid, `add_gb=${addGb} add_days=${addDays} country=${country || cur.country || ""} note=${note}`, ip);
+    } else if (action === "delete") {
+      await db.prepare("DELETE FROM users WHERE uuid = ?").bind(uuid).first();
+      await db.prepare("DELETE FROM connections WHERE uuid = ?").bind(uuid).first();
+      await db.prepare("DELETE FROM user_meta WHERE uuid = ?").bind(uuid).first();
+      await db.prepare("DELETE FROM usage_marks WHERE uuid = ?").bind(uuid).first();
+      await auditLog(db, "delete_user", uuid, "user deleted by admin", ip);
+    } else if (action === "disable" || action === "enable") {
       const status = action === "disable" ? "disabled" : "active";
       await db.prepare("UPDATE users SET status = ? WHERE uuid = ?").bind(status, uuid).first();
       await auditLog(db, action, uuid, "status -> " + status, ip);
@@ -1420,6 +1857,10 @@ async function adminOrderAction(request, db, cfg, url) {
     if (action === "approve") {
       const { order } = await approveOrder(db, id);
       await auditLog(db, "approve", order?.uuid || "", "order " + id + " approved", ip);
+    } else if (action === "delete") {
+      if (!id) throw new PublicError("Order id required", 400);
+      await db.prepare("DELETE FROM orders WHERE id = ?").bind(id).first();
+      await auditLog(db, "delete_order", "", "order " + id + " deleted by admin", ip);
     } else if (action === "reject") {
       await rejectOrder(db, id);
       await auditLog(db, "reject", "", "order " + id + " rejected", ip);
@@ -2179,7 +2620,8 @@ function qrMatrix(text) {
   return { size, rows: m.map((row) => row.join("")) };
 }
 __name(qrMatrix, "qrMatrix");
-function qrToSVG(text, px = 160) {
+var qrSvgSeq = 0;
+function qrToSVG(text, px = 220) {
   const { size, rows } = qrMatrix(text);
   const total = size + 8;
   let path = "";
@@ -2196,99 +2638,170 @@ function qrToSVG(text, px = 160) {
       c += len;
     }
   }
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${px}" height="${px}" viewBox="0 0 ${total} ${total}" shape-rendering="crispEdges"><rect width="${total}" height="${total}" fill="#fff"/><path d="${path}" fill="#000"/></svg>`;
+  const gid = "qr-grad-" + (++qrSvgSeq);
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${px}" height="${px}" viewBox="0 0 ${total} ${total}" shape-rendering="crispEdges" aria-hidden="true" focusable="false"><defs><linearGradient id="${gid}" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1d4ed8"/><stop offset="1" stop-color="#6d28d9"/></linearGradient></defs><rect width="${total}" height="${total}" rx="2" fill="#fff"/><path d="${path}" fill="url(#${gid})"/></svg>`;
 }
 __name(qrToSVG, "qrToSVG");
+function nodeQrCard(name, uri) {
+  let svg;
+  try {
+    svg = qrToSVG(uri, 220);
+  } catch {
+    return "";
+  }
+  const e = escapeHTML;
+  return `<div class="node-qr"><div class="node-qr-head"><span class="node-qr-mark" aria-hidden="true">🌐</span><span><strong>全球优选节点</strong><small>${e(name)}</small></span></div><div class="node-qr-img" role="img" aria-label="${e(name)} 节点二维码">${svg}</div><p class="node-qr-hint">📷 打开客户端扫码导入<br><small>扫码失败时，复制节点链接手动导入</small></p></div>`;
+}
+__name(nodeQrCard, "nodeQrCard");
 function renderPage(cfg, usage, origin, displayNodes, statusOverride = null, account = null, health = null) {
   const nonce = crypto.randomUUID().replaceAll("-", "");
   const e = escapeHTML;
   const status = statusOverride || (usage.expired ? "\u5DF2\u5230\u671F" : usage.exhausted ? "\u6D41\u91CF\u5DF2\u7528\u5C3D" : "\u53EF\u7528");
   const statusClass = statusOverride || usage.expired || usage.exhausted ? "status-pill status-pill--warning" : "status-pill";
   const host = new URL(origin).hostname;
-  const nodeFields = (displayNodes || directNodes(cfg, cfg.nodes)).map((n) => ({
+  const locked = Boolean(statusOverride || usage.expired || usage.exhausted || (account && account.status && account.status !== "active"));
+  const nodeFields = locked ? [] : (displayNodes || directNodes(cfg, cfg.nodes)).map((n) => ({
     name: n.name,
     uri: vlessURI(cfg, host, n),
     health: healthLine(health?.get(nodeHealthKey(n)))
   }));
-  const copyField = /* @__PURE__ */ __name((id, label, value) => '<div class="copy-item"><label for="' + e(id) + '">' + e(label) + '</label><div class="copy-row"><input id="' + e(id) + '" readonly spellcheck="false" value="' + e(value) + '"><button type="button" data-copy="' + e(id) + '" aria-label="\u590D\u5236' + e(label) + '">\u590D\u5236</button></div></div>', "copyField");
-  const nodesHtml = nodeFields.length ? nodeFields.map(
-    (f, i) => '<article class="node-card"><h3>' + e(f.name) + "</h3>" + copyField("nuri-" + i, f.name + " \xB7 \u8282\u70B9", f.uri) + f.health + "</article>"
+  const copyField = /* @__PURE__ */ __name((id, label, value, hideLabel = false) => '<div class="copy-item"><label' + (hideLabel ? ' class="sr-only"' : '') + ' for="' + e(id) + '">' + e(label) + '</label><div class="copy-row"><input id="' + e(id) + '" readonly spellcheck="false" value="' + e(value) + '"><button type="button" data-copy="' + e(id) + '" aria-label="\u590D\u5236' + e(label) + '">\u590D\u5236</button></div></div>', "copyField");
+  const nodesHtml = locked ? '<div class="locked-card"><p class="locked-icon" aria-hidden="true">🔒</p><h3>节点订阅信息已锁定</h3><p class="helper">付款开通 / 续费后显示节点订阅信息。当前状态：' + e(status) + '，开通后刷新本页即可查看节点列表与复制链接。</p><p><a class="locked-btn" href="#buy-heading">去购买 / 续费</a> <a class="locked-btn locked-btn--ghost" href="/buy">打开购买页</a></p></div>' : nodeFields.length ? nodeFields.map(
+    (f, i) => '<article class="node-card"><h3>' + e(f.name) + "</h3>" + nodeQrCard(f.name, f.uri) + copyField("nuri-" + i, f.name, f.uri, true) + f.health + "</article>"
   ).join("") : '<p class="helper">\u8BE5\u56FD\u5BB6\u6682\u65E0\u53EF\u7528\u8282\u70B9\uFF0C\u8BF7\u8054\u7CFB\u5546\u5BB6\u3002</p>';
+  const buyCountries = nodeCountries(cfg.nodes);
+  const buyCountryCode = String(account?.country || "").trim().toUpperCase();
+  const buySelectedCountry = buyCountries.some((c) => c.code === buyCountryCode) ? buyCountryCode : (buyCountries[0]?.code || "");
+  const buyPlanTags = ["⚡体验卡","🎬流媒体","🤖AI解锁","⭐推荐 🎬流媒体+🤖AI","⚡高速大流量","📅长效优惠","👑全年高速"];
+  const buyPlanOptions = (cfg.plans || []).map((pl, i) => `<label class="plan-card${i === 3 ? " plan-card--hot" : ""}">${i === 3 ? '<span class="plan-badge">⭐ 最受欢迎</span>' : ""}<input type="radio" name="plan" value="${i}"${i === 0 ? " checked" : ""}><span> ${e(pl.label)} · ${pl.traffic_gb}G / ${pl.days}天 · ¥${pl.price_cny}<br><small class="plan-tag">${buyPlanTags[i] || "⚡高速线路"}</small></span></label>`).join("");
+  const buyCountryOptions = buyCountries.map((c) => `<option value="${c.code}"${c.code === buySelectedCountry ? " selected" : ""}>${e(c.label)}</option>`).join("");
+  const buyQr = `<div class="qr-grid" aria-label="选择支付方式"><article class="qr-card"><h3>支付宝</h3><img src="/payment-qr/alipay.jpg" alt="支付宝收款码"></article><article class="qr-card"><h3>微信支付</h3><img src="/payment-qr/wechat.jpg" alt="微信支付收款码"></article></div>` + (cfg.payQrUrl ? `<div class="qr qr-extra"><h3>备用收款码</h3><img src="${e(cfg.payQrUrl)}" alt="备用收款码"></div>` : "");
+  const buyTurnstile = cfg.turnstileSiteKey ? `<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer><\/script><div class="cf-turnstile" data-sitekey="${e(cfg.turnstileSiteKey)}"></div>` : "";
+  const buySection = buyCountries.length && (cfg.plans || []).length ? `<section aria-labelledby="buy-heading"><div class="section-heading"><div><p class="eyebrow">购买流量</p><h2 id="buy-heading">续费 / 购买流量</h2></div><p class="section-lead">选套餐与国家，扫码付款后提交订单，商家确认后开通。</p></div><div class="trust-grid" aria-label="服务保障"><div class="trust-item"><span class="trust-icon" aria-hidden="true">🚀</span><span><strong>即时开通</strong><small>付款提交单号，商家确认后快速开通</small></span></div><div class="trust-item"><span class="trust-icon" aria-hidden="true">🎬</span><span><strong>流媒体解锁</strong><small>Netflix / YouTube 等流媒体流畅观看</small></span></div><div class="trust-item"><span class="trust-icon" aria-hidden="true">🤖</span><span><strong>AI 解锁</strong><small>ChatGPT 等 AI 服务稳定访问</small></span></div><div class="trust-item"><span class="trust-icon" aria-hidden="true">🛡️</span><span><strong>售后保障</strong><small>节点异常可联系商家处理，国家不加价</small></span></div></div><form method="post" action="/buy/order"><p>选择套餐：</p><div class="plan-grid">${buyPlanOptions}</div><label class="buy-label">国家<select name="country">${buyCountryOptions}</select></label><p><small>请按所选套餐金额扫码付款。流量与有效期自商家确认开通时起算；国家不加价。</small></p>${buyQr}<label class="buy-label">交易单号（必填，填微信/支付宝付款后的单号方便核对）<input name="buyer_txn" maxlength="128" autocomplete="off" required></label>${buyTurnstile}<button class="buy-submit" type="submit">我已付款，提交订单</button></form></section>` : "";
+  const capBadges = '<div class="cap-row" aria-label="节点能力"><span class="cap">🎬流媒体解锁</span><span class="cap">🤖AI解锁</span><span class="cap">⚡高速线路</span><span class="cap">🌍全球节点</span><span class="cap">📶延迟优化</span></div>';
   const html = [
-    '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>\u76F4\u63A5\u8282\u70B9</title>',
+    '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>\u5168\u7403\u4F18\u9009\u8282\u70B9 \u00B7 \u76F4\u63A5\u8282\u70B9</title>',
     '<style nonce="' + nonce + '">',
     "*{box-sizing:border-box}",
+    ".sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}",
     ":root{color-scheme:light}",
     'body{min-height:100vh;font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;background:radial-gradient(circle at top left,#e0f2fe 0,transparent 34%),#f4f7fb;color:#172437}',
     "main{width:calc(100% - 32px);max-width:1040px;margin:clamp(16px,4vw,36px) auto;padding:0 0 24px}",
     "h1,h2,h3,p{margin-top:0}",
-    "h1{margin-bottom:0;font-size:clamp(1.65rem,4vw,2.25rem);line-height:1.15;letter-spacing:-.025em}",
+    "h1{margin-bottom:0;font-size:clamp(1.45rem,3.5vw,2rem);line-height:1.15;letter-spacing:-.025em}",
     "h2{font-size:1.2rem;line-height:1.3;margin-bottom:0}",
     "h3{font-size:1rem;line-height:1.3;margin:0 0 12px}",
-    ".eyebrow{margin:0 0 6px;color:#526273;font-size:.75rem;font-weight:750;letter-spacing:.1em;text-transform:uppercase}",
-    ".panel-header{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin:0 0 20px}",
+    ".eyebrow{margin:0 0 4px;color:#526273;font-size:.75rem;font-weight:750;letter-spacing:.1em;text-transform:uppercase}",
+    ".panel-header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 12px}",
     ".status-pill{display:inline-flex;align-items:center;min-height:32px;padding:4px 12px;border-radius:999px;background:#ecfdf5;color:#166534;font-size:.875rem;font-weight:700;white-space:nowrap}",
     ".status-pill--warning{background:#fff7ed;color:#9a3412}",
-    ".announcement{display:flex;gap:12px;align-items:flex-start;background:linear-gradient(135deg,#eff6ff,#f0fdf4);border:1px solid #c7ddf7;border-radius:14px;padding:14px 18px;margin:0 0 18px}",
-    ".announcement strong{flex:none;color:#145ad3}",
-    ".announcement p{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}",
-    "section{background:#fff;padding:clamp(16px,3vw,24px);border:1px solid #e1e8f0;border-radius:18px;margin:16px 0;box-shadow:0 8px 24px #1724370a}",
+    ".announcement{display:flex;gap:10px;align-items:center;background:linear-gradient(135deg,#eff6ff,#f0fdf4);border:1px solid #c7ddf7;border-radius:12px;padding:10px 14px;margin:0 0 12px;font-size:.92rem;line-height:1.5}",
+    ".announcement strong{flex:none;color:#2563EB}",
+    ".topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:#fff;border:1px solid #e1e8f0;border-radius:14px;padding:10px 14px;margin:0 0 12px;box-shadow:0 8px 24px #1724370a}",
+    ".topbar .brand{font-weight:850;font-size:1.08rem;text-decoration:none;background:linear-gradient(90deg,#2563EB,#7C3AED);-webkit-background-clip:text;background-clip:text;color:transparent}",
+    ".topbar nav{display:flex;gap:8px;flex-wrap:wrap;align-items:center}",
+    ".topbar nav a{display:inline-flex;align-items:center;min-height:40px;padding:7px 13px;border:1px solid #dbe3ed;border-radius:9px;background:#fff;text-decoration:none;font-weight:650;color:#33465d}",
+    ".topbar nav a:hover{background:#eff6ff;border-color:#bfdbfe}",
+    ".announcement p{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}",".cap-row{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 12px}",".locked-card{grid-column:1/-1;text-align:center;background:#f8fafc;border:1px dashed #cbd5e1;border-radius:14px;padding:28px 20px;color:#475569}",".locked-icon{font-size:2rem;margin:0 0 8px}",".locked-btn{display:inline-flex;align-items:center;min-height:42px;padding:9px 18px;border-radius:11px;background:linear-gradient(135deg,#2563EB,#7C3AED);color:#fff;text-decoration:none;font-weight:700;margin:6px 4px 0;box-shadow:0 8px 20px #2563eb33}",".locked-btn--ghost{background:#fff;color:#2563eb;border:1px solid #bfdbfe}",".cap{padding:4px 10px;border-radius:999px;background:#eff6ff;border:1px solid #bfdbfe;color:#1d4ed8;font-size:.8rem;line-height:1.4;font-weight:700}",
+    ".plan-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:12px;margin:12px 0}",
+    ".plan-card{position:relative;display:flex;gap:10px;align-items:flex-start;margin:0;padding:16px;border:1.5px solid #dbe3ed;border-radius:16px;background:#fbfdff;cursor:pointer;font-weight:650;transition:border-color .15s,box-shadow .15s,transform .15s}",
+    ".plan-card--hot{border-color:#7C3AED;background:linear-gradient(160deg,#eff6ff,#f5f3ff);box-shadow:0 12px 28px #7c3aed26}",
+    ".plan-badge{position:absolute;top:-10px;right:12px;padding:2px 10px;border-radius:999px;background:linear-gradient(135deg,#F59E0B,#EF4444);color:#fff;font-size:12px;font-weight:800;box-shadow:0 6px 14px #ef444440}",
+    ".plan-card:hover{border-color:#93c5fd;background:#eff6ff;transform:translateY(-2px);box-shadow:0 10px 24px #17243714}",
+    ".plan-card:has(input:checked){border-color:#2563EB;background:linear-gradient(160deg,#eff6ff,#ede9fe);box-shadow:0 0 0 3px #bfdbfe,0 12px 28px #2563eb26}",
+    ".plan-card input{margin-top:4px;flex:none;accent-color:#2563EB}",
+    ".plan-tag{display:inline-block;margin-top:6px;padding:2px 10px;border-radius:999px;background:#ecfdf5;color:#166534;font-size:12px;font-weight:700}",
+    ".trust-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:12px;margin:0 0 16px}",
+    ".trust-item{display:flex;gap:10px;align-items:flex-start;padding:14px;border:1px solid #e1e8f0;border-radius:14px;background:linear-gradient(160deg,#fff,#f8fbff);box-shadow:0 8px 20px #1724370a}",
+    ".trust-item .trust-icon{flex:none;width:38px;height:38px;display:grid;place-items:center;border-radius:11px;background:linear-gradient(135deg,#2563EB,#7C3AED);font-size:19px;box-shadow:0 8px 18px #2563eb33}",
+    ".trust-item strong{display:block;font-size:.95rem;line-height:1.35}",
+    ".trust-item small{display:block;margin-top:2px;color:#526273;line-height:1.45}",
+    ".buy-label{display:block;margin-top:12px;font-weight:600}",
+    ".buy-label input,.buy-label select{display:block;width:100%;min-height:44px;margin-top:6px;padding:10px 12px;border:1px solid #bcc8d7;border-radius:8px;background:#fff;color:inherit;font:inherit}",
+    ".qr-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:14px;margin:18px 0}",
+    ".qr-card{min-width:0;border:1px solid #dce5ef;border-radius:12px;padding:14px;background:#f8fafc;text-align:center}",
+    ".qr-card img{display:block;width:100%;max-width:320px;max-height:420px;object-fit:contain;margin:0 auto;border-radius:8px}",
+    ".qr{border:2px dashed #bcc8d7;border-radius:12px;padding:20px;text-align:center;color:#526273}",
+    ".qr img{display:block;max-width:260px;width:100%;height:auto;margin:10px auto 0}",
+    ".buy-submit{min-height:46px;margin-top:14px;padding:11px 22px;border:0;border-radius:12px;background:linear-gradient(135deg,#2563EB,#7C3AED);color:#fff;cursor:pointer;font:inherit;font-weight:700;box-shadow:0 8px 20px #2563eb33;transition:filter .15s,transform .15s}",
+    ".buy-submit:hover{filter:brightness(1.08);transform:translateY(-1px)}",
+    "section{background:#fff;padding:clamp(14px,2.5vw,20px);border:1px solid #e1e8f0;border-radius:16px;margin:12px 0;box-shadow:0 8px 24px #1724370a}",
     ".summary-card{background:linear-gradient(145deg,#fff,#f8fbff)}",
-    ".section-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:18px}",
+    ".section-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;margin-bottom:14px}",
     ".section-lead{max-width:42ch;margin:0;color:#526273;font-size:.9rem}",
     ".stats-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:16px 0}",
-    ".stat-card{min-width:0;padding:14px;border:1px solid #e2e8f0;border-radius:12px;background:#fff}",
+    ".stat-card{position:relative;overflow:hidden;min-width:0;padding:14px;border:1px solid #e2e8f0;border-radius:14px;background:linear-gradient(160deg,#fff,#f8fbff);box-shadow:0 8px 20px #1724370a}",
+    ".stat-card::before{content:\"\";position:absolute;inset:0 auto 0 0;width:4px;background:linear-gradient(180deg,#2563EB,#7C3AED)}",
     ".stat-card span{display:block;color:#526273;font-size:.82rem}",
     ".stat-card strong{display:block;margin-top:4px;color:#172437;font-size:clamp(1rem,2vw,1.3rem);overflow-wrap:anywhere}",
-    ".stat-card--primary{background:#eff6ff;border-color:#bfdbfe}",
+    ".stat-card--primary{background:linear-gradient(145deg,#eff6ff,#ede9fe);border-color:#c4b5fd}",
     ".usage-progress{display:block;width:100%;height:14px;margin:14px 0 8px;accent-color:#2563eb}",
     ".helper{margin:0;color:#526273;font-size:.86rem}",
     ".health-line{margin:10px 0 0;color:#526273;font-size:.86rem}",
     ".copy-grid,.node-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}",
-    ".subscription-card,.node-card{min-width:0;padding:14px;border:1px solid #e1e8f0;border-radius:14px;background:#fbfdff}",
+    ".subscription-card,.node-card{min-width:0;padding:12px;border:1px solid #e1e8f0;border-radius:14px;background:#fbfdff}",
+    ".node-card h3{margin:0 0 8px;font-size:.95rem}",
+    ".node-card .health-line{margin-top:8px}",
+    ".node-qr{max-width:340px;margin:14px auto;padding:18px 18px 16px;border:2px solid transparent;border-radius:20px;background:linear-gradient(#fff,#fff) padding-box,linear-gradient(135deg,#2563eb,#7c3aed) border-box;box-shadow:0 16px 36px rgb(79 70 229 / .18);text-align:center;color:#172437}",
+    ".node-qr-head{display:flex;align-items:center;justify-content:center;gap:10px;text-align:left}",
+    ".node-qr-mark{flex:none;display:grid;place-items:center;width:40px;height:40px;border-radius:12px;background:linear-gradient(135deg,#2563eb,#7c3aed);font-size:20px;box-shadow:0 8px 18px rgb(37 99 235 / .35)}",
+    ".node-qr-head strong{display:block;font-size:1.05rem;line-height:1.3;background:linear-gradient(90deg,#2563eb,#7c3aed);-webkit-background-clip:text;background-clip:text;color:transparent}",
+    ".node-qr-head small{display:block;color:#64748b;font-size:.85rem}",
+    ".node-qr-img{width:fit-content;max-width:100%;margin:14px auto 10px;padding:10px;background:#fff;border:1px solid #e0e7ff;border-radius:16px;box-shadow:inset 0 0 0 1px #f1f5f9}",
+    ".node-qr-img svg{display:block;width:min(220px,72vw);height:auto}",
+    ".node-qr-hint{margin:0;font-weight:650;color:#334155;line-height:1.5}",
+    ".node-qr-hint small{font-weight:400;color:#64748b}",
     ".copy-item label{display:block;margin:0 0 7px;font-size:.9rem;font-weight:650}",
     ".copy-row{display:flex;align-items:stretch;gap:8px;min-width:0}",
     ".copy-row input{flex:1 1 auto;min-width:0;width:0;min-height:44px;padding:10px 11px;border:1px solid #bcc8d7;border-radius:8px;background:#fff;color:#172437;font:inherit;font-size:.88rem}",
-    ".copy-row button{flex:0 0 auto;min-width:68px;min-height:44px;padding:9px 13px;border:0;border-radius:8px;background:#145ad3;color:#fff;font:inherit;font-weight:650;cursor:pointer;transition:background-color .15s,transform .15s}",
-    ".copy-row button:hover{background:#0e49b2;transform:translateY(-1px)}",
+    ".copy-row button{flex:0 0 auto;min-width:68px;min-height:44px;padding:9px 13px;border:0;border-radius:11px;background:linear-gradient(135deg,#2563EB,#7C3AED);color:#fff;font:inherit;font-weight:700;cursor:pointer;box-shadow:0 6px 16px #2563eb2e;transition:filter .15s,transform .15s}",
+    ".copy-row button:hover{filter:brightness(1.08);transform:translateY(-1px)}",
     "details{margin:8px 0 0}",
-    "details summary{color:#145ad3;font-size:.875rem;font-weight:600;cursor:pointer}",
+    "details summary{color:#2563EB;font-size:.875rem;font-weight:600;cursor:pointer}",
     "details img{display:block;width:160px;height:160px;margin:10px 0 0;background:#fff;border:1px solid #e1e8f0;border-radius:10px}",
     "#notice{min-height:26px;margin:12px 0 0;color:#166534;font-weight:600}",
-    ".rotate-form button{min-height:44px;padding:10px 16px;border:0;border-radius:9px;background:#145ad3;color:#fff;font:inherit;font-weight:650;cursor:pointer}",
+    ".rotate-form button{min-height:46px;padding:11px 20px;border:0;border-radius:12px;background:linear-gradient(135deg,#2563EB,#7C3AED);color:#fff;font:inherit;font-weight:700;cursor:pointer;box-shadow:0 8px 20px #2563eb33}",
+    ".node-rotate{margin-top:18px;padding-top:18px;border-top:1px solid #e1e8f0}",
+    ".node-rotate .section-heading{margin-bottom:10px}",
+    ".node-rotate .helper{margin:0 0 12px}",
     ":focus-visible{outline:3px solid #60a5fa;outline-offset:3px}",
+    ".topbar{position:sticky;top:12px;z-index:50;background:rgb(255 255 255 / .85);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}",
+    "@media(prefers-color-scheme:dark){:root{color-scheme:dark}body{background:radial-gradient(circle at top left,#1e1b4b 0,transparent 34%),#0b1220;color:#f1f5f9}section,.topbar,.stat-card,.node-card,.subscription-card,.plan-card,.trust-item{background:#111a2e;border-color:#1e293b;color:#f1f5f9}.topbar{background:rgb(17 26 46 / .85)}.topbar nav a{background:#1a2440;border-color:#334155;color:#cbd5e1}.topbar nav a:hover{background:#24305a}.eyebrow,.section-lead,.helper,.health-line,.stat-card span,.trust-item small,small{color:#94a3b8}.stat-card strong{color:#f1f5f9}.stat-card--primary{background:linear-gradient(145deg,#1e1b4b,#111a2e);border-color:#4338ca}.summary-card{background:linear-gradient(145deg,#111a2e,#0f172a)}.announcement{background:linear-gradient(135deg,#1e1b4b,#052e22);border-color:#334155}.cap{background:#1e1b4b;border-color:#4338ca;color:#a5b4fc}.status-pill{background:#064e3b;color:#d1fae5}.status-pill--warning{background:#78350f;color:#fef3c7}.plan-card--hot{background:linear-gradient(160deg,#1e1b4b,#111a2e)}.plan-card:hover{background:#1a2440}.plan-card:has(input:checked){background:linear-gradient(160deg,#1e1b4b,#1a2440)}.plan-tag{background:#064e3b;color:#d1fae5}.qr-card{background:#1a2440;border-color:#334155}.qr{border-color:#334155;color:#94a3b8}.buy-label input,.buy-label select,.copy-row input{background:#0b1220;border-color:#334155;color:#f1f5f9}.locked-card{background:#1a2440;border-color:#334155;color:#cbd5e1}.locked-btn--ghost{background:#1a2440;color:#a5b4fc;border-color:#4338ca}.node-rotate{border-top-color:#1e293b}details img{background:#fff;border-color:#334155}}",
     "@media(max-width:760px){main{width:calc(100% - 24px);margin:16px auto}.stats-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.copy-grid,.node-grid{grid-template-columns:1fr}.panel-header{align-items:flex-start;flex-direction:column}.section-heading{flex-direction:column}.section-lead{max-width:none}}",
     "@media(max-width:420px){main{width:calc(100% - 20px)}section{padding:16px}.announcement{padding:12px}.copy-row{flex-direction:column}.copy-row button{width:100%}}",
     "@media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;transition-duration:.01ms!important}}",
-    '</style></head><body><main class="panel-shell">',
+    '</style></head><body><main class="panel-shell"><header class="topbar"><a class="brand" href="/buy">全球优选节点</a><nav aria-label="\u7528\u6237\u5BFC\u822A"><a href="#usage-title">\u6982\u89C8</a><a href="#buy-heading">\u8D2D\u4E70\u6D41\u91CF</a><a href="#nodes-heading">\u6211\u7684\u8BA2\u9605\u8282\u70B9</a><a href="#buy-heading">\u6211\u7684\u8BA2\u5355</a></nav></header>',
     '<aside class="announcement" aria-label="\u670D\u52A1\u516C\u544A"><strong>\u516C\u544A</strong><p>',
     e(cfg.announcement || "\u6682\u65E0\u516C\u544A"),
-    '</p></aside><header class="panel-header"><div><p class="eyebrow">CF WORKER \xB7 \u670D\u52A1\u9762\u677F</p><h1>',
-    e(cfg.country),
+    '</p></aside><header class="panel-header"><div><p class="eyebrow">全球优选节点 \xB7 \u670D\u52A1\u9762\u677F</p><h1>',
+    e(normalizeCountryLabel(cfg.country)),
     '</h1></div><span class="' + statusClass + '">' + e(status) + "</span></header>",
+    capBadges,
     '<section class="summary-card" aria-labelledby="usage-title"><div class="section-heading"><div><p class="eyebrow">\u8D26\u53F7\u6982\u89C8</p><h2 id="usage-title">\u6D41\u91CF\u4E0E\u6709\u6548\u671F</h2></div><p class="section-lead">\u7EDF\u8BA1\u5DF2\u8F6C\u53D1\u7684\u6709\u6548\u8F7D\u8377\uFF1B\u6D41\u91CF\u4E3A\u6574\u4E2A\u8D26\u53F7\u5171\u7528\u989D\u5EA6\u3002</p></div>',
     '<div class="stats-grid"><div class="stat-card stat-card--primary"><span>\u5269\u4F59\u6D41\u91CF</span><strong>',
     (usage.remaining / GIB).toFixed(2),
-    ' GiB</strong></div><div class="stat-card"><span>\u603B\u6D41\u91CF</span><strong>',
+    ' GB</strong></div><div class="stat-card"><span>\u603B\u6D41\u91CF</span><strong>',
     (cfg.total / GIB).toFixed(2),
-    ' GiB</strong></div><div class="stat-card"><span>\u5269\u4F59\u65F6\u95F4</span><strong>',
+    ' GB</strong></div><div class="stat-card"><span>\u5269\u4F59\u65F6\u95F4</span><strong>',
     usage.remainingDays.toFixed(1),
     ' \u5929</strong></div><div class="stat-card"><span>\u5230\u671F\u65F6\u95F4</span><strong>',
-    e(new Date(cfg.expires).toISOString()),
-    '</strong></div></div><label class="sr-only" for="usage-progress">\u6D41\u91CF\u4F7F\u7528\u8FDB\u5EA6</label><progress id="usage-progress" class="usage-progress" max="',
+    e(new Date(cfg.expires).toISOString().slice(0,10)),
+    '</strong></div></div><label class="sr-only" for="usage-progress">\u6D41\u91CF\u4F7F\u7528\u8FDB\u5EA6</label><progress id="usage-progress" class="usage-progress" style="accent-color:', (cfg.total && usage.remaining/cfg.total<=0.05 ? "#DC2626" : cfg.total && usage.remaining/cfg.total<=0.2 ? "#D97706" : "#2563EB"), '" max="',
     Math.max(cfg.total, 1),
     '" value="',
     Math.min(usage.used, cfg.total),
     '" aria-label="\u6D41\u91CF\u4F7F\u7528\u60C5\u51B5"></progress><p class="helper">\u989D\u5EA6\u6309\u5B9E\u9645\u8F6C\u53D1\u7684\u6709\u6548\u8F7D\u8377\u7EDF\u8BA1\u3002</p></section>',
-    '<section aria-labelledby="nodes-heading"><div class="section-heading"><div><p class="eyebrow">\u8282\u70B9\u5217\u8868</p><h2 id="nodes-heading">\u76F4\u63A5\u8282\u70B9</h2></div><p class="section-lead">\u6309\u8D26\u53F7\u56FD\u5BB6\u751F\u6210\u7684\u76F4\u63A5\u8282\u70B9\u94FE\u63A5\uFF0C\u8BF7\u50CF\u5BC6\u7801\u4E00\u6837\u4FDD\u7BA1\u3002</p></div><div class="node-grid">',
+    '<section aria-labelledby="nodes-heading"><div class="section-heading"><div><p class="eyebrow">\u8282\u70B9\u5217\u8868</p><h2 id="nodes-heading">\u76F4\u63A5\u8282\u70B9</h2></div><p class="section-lead">\u6309\u8D26\u53F7\u56FD\u5BB6\u751F\u6210\u7684\u76F4\u63A5\u8282\u70B9\u94FE\u63A5\uFF0C\u8BF7\u50CF\u5BC6\u7801\u4E00\u6837\u4FDD\u7BA1\u3002</p></div>' + (!locked && nodeFields.length ? '<p><button type="button" data-copy-all aria-label="复制节点" style="min-height:46px;padding:11px 20px;border:0;border-radius:12px;background:linear-gradient(135deg,#2563EB,#7C3AED);color:#fff;cursor:pointer;font:inherit;font-weight:700;box-shadow:0 8px 20px #2563eb33">复制节点</button></p>' : '') + '<div class="node-grid">',
     nodesHtml,
-    '</div><p id="notice" role="status" aria-live="polite"></p></section>',
-    account?.source === "user" ? '<section aria-labelledby="rotate-heading"><div class="section-heading"><div><p class="eyebrow">\u8D26\u53F7\u5B89\u5168</p><h2 id="rotate-heading">\u8F6E\u6362 UUID</h2></div><p class="section-lead">\u6000\u7591 UUID \u6CC4\u9732\u65F6\u53EF\u7ACB\u5373\u4F5C\u5E9F\u65E7\u94FE\u63A5\uFF1B\u65B0\u7684\u94FE\u63A5\u4EC5\u663E\u793A\u4E00\u6B21\u3002</p></div><p class="helper">\u4E0B\u6B21\u8F6E\u6362\u9700\u95F4\u9694 ' + cfg.rotateIntervalDays + ' \u5929\u3002</p><form class="rotate-form" method="post" action="' + e(origin + "/" + cfg.uuid + "/rotate") + '"><button type="submit">\u8F6E\u6362\u6211\u7684 UUID</button></form></section>' : "",
+    '</div><p id="notice" role="status" aria-live="polite"></p>',
+    !locked && account?.source === "user" && cfg.nodeTotal ? '<div class="node-rotate" aria-labelledby="node-rotate-heading"><div class="section-heading"><div><p class="eyebrow">节点轮换</p><h2 id="node-rotate-heading">申请轮换节点</h2></div><p class="section-lead">当前显示 1 条节点，剩余备用节点 ' + (cfg.nodeRemaining ?? 0) + ' 条。轮换时同时更换 UUID，旧节点链接彻底作废，请使用新节点，并收藏跳转后的新页面。</p></div>' + ((cfg.nodeRemaining ?? 0) > 0 ? '<form class="rotate-form" method="post" action="' + e(origin + "/" + cfg.uuid + "/rotate-node") + '"><button type="submit">申请轮换节点</button></form>' : '<p class="helper">备用节点已用完，请联系商家。</p>') + '</div>' : "",
+    '</section>',
+    buySection,
     '</main><script nonce="' + nonce + '">',
-    "document.addEventListener('click',async event=>{const button=event.target instanceof Element?event.target.closest('button[data-copy]'):null;if(!button)return;const input=document.getElementById(button.dataset.copy);const notice=document.getElementById('notice');if(!input||!notice)return;try{await navigator.clipboard.writeText(input.value);notice.textContent=button.getAttribute('aria-label')+'\u6210\u529F';}catch{input.focus();input.select();notice.textContent='\u590D\u5236\u672A\u81EA\u52A8\u5B8C\u6210\uFF0C\u5185\u5BB9\u5DF2\u9009\u4E2D\uFF0C\u8BF7\u6309 Ctrl+C \u590D\u5236';}});",
+    "document.addEventListener('click',async event=>{const button=event.target instanceof Element?event.target.closest('button[data-copy],button[data-copy-all]'):null;if(!button)return;const notice=document.getElementById('notice');if(!notice)return;const all=button.hasAttribute('data-copy-all');const input=all?null:document.getElementById(button.dataset.copy);if(!all&&!input)return;const text=all?[...document.querySelectorAll('input[id^=\"nuri-\"]')].map(el=>el.value).join('\n'):input.value;try{await navigator.clipboard.writeText(text);notice.textContent=button.getAttribute('aria-label')+'\u6210\u529F';}catch{if(input){input.focus();input.select();}notice.textContent='\u590D\u5236\u672A\u81EA\u52A8\u5B8C\u6210\uFF0C\u5185\u5BB9\u5DF2\u9009\u4E2D\uFF0C\u8BF7\u6309 Ctrl+C \u590D\u5236';}});",
     "<\/script></body></html>"
   ].join("");
-  return response(html, 200, "text/html; charset=utf-8", { "Content-Security-Policy": "default-src 'none'; style-src 'nonce-" + nonce + "'; script-src 'nonce-" + nonce + "'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" });
+  return response(html, 200, "text/html; charset=utf-8", { "Content-Security-Policy": "default-src 'none'; img-src 'self' https:; style-src 'nonce-" + nonce + "'; script-src 'nonce-" + nonce + "'" + (cfg.turnstileSiteKey ? " https://challenges.cloudflare.com" : "") + (cfg.turnstileSiteKey ? "; frame-src https://challenges.cloudflare.com" : "") + "; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" });
 }
 __name(renderPage, "renderPage");
 var COUNTRY_MAP = Object.freeze({
@@ -2591,6 +3104,7 @@ __name(flagToCode, "flagToCode");
 function resolveCountry(input) {
   if (!input) return { code: "US", cn: "\u7F8E\u56FD", flag: "\u{1F1FA}\u{1F1F8}" };
   const raw = String(input).trim();
+  if (/^(world|global)$/i.test(raw) || raw.includes("\u4E16\u754C") || raw.includes("\u5168\u7403")) return { code: "WORLD", cn: "\u4E16\u754C", flag: "\u{1F310}" };
   const flagEmoji = raw.match(/[\u{1F1E6}-\u{1F1FF}]{2}/u)?.[0] || "";
   const rest = raw.replace(/[\u{1F1E6}-\u{1F1FF}]{2}/gu, "").trim();
   const tokens = [...rest.matchAll(/(?<![A-Za-z])[A-Za-z]{2}(?![A-Za-z])/g)].map((m) => m[0].toUpperCase());
@@ -2642,6 +3156,7 @@ export {
   parseVless,
   qrEncodeBytes,
   qrMatrix,
+  nodeQrCard,
   qrToSVG,
   readConfig,
   recordIpBinding,
