@@ -1,0 +1,54 @@
+name: Probe nodes (GitHub vantage)
+
+# Hourly node health probe from a GitHub-hosted runner.
+# Each run generates a fresh health secret inside the runner, syncs it to
+# the Worker (overwriting the previous one), then probes and reports with
+# that same secret. The secret value is never stored in GitHub or printed.
+
+on:
+  schedule:
+    - cron: '7 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: probe-nodes
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      WORKER_URL: https://cf-worker-quota.xiluobo1.workers.dev
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Test prober
+        run: node --test tests/probe-nodes.test.mjs
+      - name: Rotate health secret and sync it to the Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "CLOUDFLARE_API_TOKEN Actions secret is not set."
+            exit 1
+          fi
+          account_id="$(curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" https://api.cloudflare.com/client/v4/accounts | jq -r '.result | if length == 1 then .[0].id else empty end')"
+          if [ -z "$account_id" ]; then
+            echo "Expected the Cloudflare token to access exactly one account."
+            exit 1
+          fi
+          echo "::add-mask::$account_id"
+          secret="$(openssl rand -hex 32)"
+          echo "::add-mask::$secret"
+          printf '%s' "$secret" | CLOUDFLARE_ACCOUNT_ID="$account_id" npx --yes wrangler@4.119.0 secret put NODE_HEALTH_SECRET --name cf-worker-quota
+          echo "NODE_HEALTH_SECRET=$secret" >> "$GITHUB_ENV"
+          echo "Worker health secret rotated and synced."
+      - name: Probe and report (github source)
+        run: node scripts/probe-nodes.mjs --source github --url "$WORKER_URL"
