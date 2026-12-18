@@ -369,7 +369,7 @@ async function handleRotateNode(request, db, cfg, account, url) {
     throw storageError(error);
   }
   await auditLog(db, "rotate_node", account.uuid, "node " + (idx + 1) + " -> " + (idx + 2) + " of " + pool.length + "; uuid rotated to " + next.slice(0, 8) + "\u2026", clientIP(request));
-  const res = redirect303("/" + next);
+  const res = redirect303("/" + next + "#nodes");
   try {
     const { results } = await db.prepare("SELECT id FROM orders WHERE uuid = ? ORDER BY created_ms DESC").bind(next).all();
     const linked = (results || []).map((r) => String(r.id || "").toUpperCase()).filter((id) => /^ORD-[0-9A-F]{32}$/.test(id));
@@ -983,10 +983,13 @@ async function handleRequest(request, env, ctx) {
   // 路由整合：客户面板 /dashboard*、管理员入口 /admin（旧路由保留兼容）
   if (!ws && (request.method === "GET" || request.method === "HEAD")) {
     const redirect = (to) => new Response(null, { status: 302, headers: { Location: to, "Cache-Control": "no-store" } });
-    if (url.pathname === "/dashboard" || url.pathname === "/dashboard/buy") return redirect("/buy" + url.search);
     if (url.pathname === "/admin" || url.pathname === "/admin/") return redirect("/" + cfg.uuid + "/admin/users");
-    if (url.pathname === "/dashboard/orders") return renderMyOrders(request, database(env));
-    if (url.pathname === "/dashboard/subscription") return renderMySubscription(request, database(env));
+    // 客户一页：订单 + 流量 + 节点都在 /<uuid> 流量页，顶部按钮锚点跳段；
+    // /dashboard* 只做入口，按 Cookie 订单直达该页对应锚点段。
+    if (url.pathname === "/dashboard") return renderCustomerEntry(request, database(env), "overview");
+    if (url.pathname === "/dashboard/buy") return renderCustomerEntry(request, database(env), "buy");
+    if (url.pathname === "/dashboard/orders") return renderCustomerEntry(request, database(env), "orders");
+    if (url.pathname === "/dashboard/subscription") return renderCustomerEntry(request, database(env), "nodes");
   }
   if (parts[1] === "buy" || parts[1] === "order" || parts[1] === "payment-qr") {
     if (ws) return response("Not found", 404);
@@ -1046,7 +1049,8 @@ async function handleRequest(request, env, ctx) {
   const rcfg = view.rcfg;
   const displayNodes = view.nodes;
   const health = await getNodeHealth(db, cfg, displayNodes);
-  return renderPage(rcfg, usage, url.origin, displayNodes, account.status !== "active" ? "\u5DF2\u505C\u7528" : null, account, health);
+  const orders = await loadAccountOrders(request, db, account);
+  return renderPage(rcfg, usage, url.origin, displayNodes, account.status !== "active" ? "\u5DF2\u505C\u7528" : null, account, health, orders);
 }
 __name(handleRequest, "handleRequest");
 async function handleSelfRotate(request, db, cfg, account, url) {
@@ -1087,7 +1091,7 @@ function simplePage(title, body, imgSrc = "'none'", cspExtra = "", pageClass = "
   const isAdmin = pageClass === "admin";
   const topbar = isAdmin
     ? '<header class="topbar"><a class="brand" href="/buy"><span class="brand-mark" aria-hidden="true">◆</span><span>全球优选节点</span></a><nav class="topnav" aria-label="管理导航"><span class="topnav-label">管理后台</span></nav></header>'
-    : '<header class="topbar"><a class="brand" href="/dashboard"><span class="brand-mark" aria-hidden="true">◆</span><span>全球优选节点</span></a><nav class="topnav" aria-label="用户导航"><a href="/dashboard">概览</a><a href="/buy">购买流量</a><a href="/dashboard/subscription">我的订阅节点</a><a href="/dashboard/orders">我的订单</a></nav></header>';
+    : '<header class="topbar"><a class="brand" href="/dashboard"><span class="brand-mark" aria-hidden="true">◆</span><span>全球优选节点</span></a><nav class="topnav" aria-label="用户导航"><a href="/dashboard">概览</a><a href="/dashboard/subscription">我的节点</a><a href="/dashboard/buy">购买流量</a><a href="/dashboard/orders">我的订单</a></nav></header>';
   const html = `<!doctype html><html lang="zh-CN"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">${headExtra}
@@ -1121,7 +1125,8 @@ function simplePage(title, body, imgSrc = "'none'", cspExtra = "", pageClass = "
   }
 }
 *,*::before,*::after{box-sizing:border-box}
-html{-webkit-text-size-adjust:100%}
+html{-webkit-text-size-adjust:100%;scroll-behavior:smooth}
+section[id]{scroll-margin-top:84px}
 body{margin:0;min-height:100vh;font:15px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,"Noto Sans SC","PingFang SC","Microsoft YaHei",sans-serif;color:var(--text);background:var(--bg);-webkit-font-smoothing:antialiased}
 body::before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;background:radial-gradient(ellipse 80% 50% at 50% -20%,rgb(79 70 229 / .12),transparent),radial-gradient(ellipse 60% 40% at 100% 0%,rgb(139 92 246 / .08),transparent)}
 main{width:calc(100% - 32px);max-width:1120px;margin:0 auto;padding:28px 0 64px}
@@ -1247,6 +1252,254 @@ tbody tr:hover{background:var(--bg-subtle)} tbody tr:last-child td{border-bottom
 @media (max-width:900px){.admin-layout{grid-template-columns:minmax(0,1fr)}.admin-sidebar{position:static}.admin-nav{flex-direction:row;flex-wrap:wrap}.admin-nav a{width:auto}}
 @media (max-width:640px){main{width:calc(100% - 24px);padding:20px 0 48px}.topbar{width:calc(100% - 24px);padding:10px 0}.topnav{gap:2px}.topnav a{padding:6px 10px;font-size:.8125rem}.admin-head{padding:16px}.admin-section{padding:16px}.metric-grid{grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}.metric strong{font-size:1.25rem}.empty-state{padding:32px 16px}}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
+
+/* ===== v39 浅色排版美化（间距/对齐） ===== */
+main{padding:24px 0 56px}
+section{margin:16px 0;padding:24px}
+main>h1{margin-bottom:18px}
+.topbar{gap:12px 16px;padding:12px 0}
+.kv-grid{gap:16px 20px}
+.kv-grid>div{min-width:0;padding:14px 16px;border:1px solid var(--border);border-radius:var(--radius-md);background:var(--bg-subtle)}
+.kv-grid dd{line-height:1.5}
+.metric-grid{gap:14px;align-items:stretch}
+.metric{display:flex;flex-direction:column;align-items:flex-start;min-height:132px;padding:18px}
+.metric-icon{margin-bottom:10px}
+.metric span{line-height:1.45}
+.metric strong{margin-top:auto;padding-top:6px;line-height:1.15}
+.metric--alert{border-color:#fca5a5;background:linear-gradient(160deg,#fff1f2,var(--bg-elevated));box-shadow:0 0 0 1px rgb(239 68 68/.18),0 12px 28px -14px rgb(239 68 68/.45)}
+.metric--alert::before{background:#ef4444;width:4px}
+.metric--alert strong{color:#dc2626}
+.metric--alert .metric-icon{background:#fee2e2}
+.metric-alert-badge{display:inline-block;margin-left:8px;padding:2px 9px;border-radius:999px;background:#fee2e2;border:1px solid #fca5a5;color:#b91c1c;font-size:.72rem;font-weight:700;line-height:1.5;vertical-align:middle;animation:metric-pulse 2.4s ease-in-out infinite}
+@keyframes metric-pulse{0%,100%{box-shadow:0 0 0 3px rgb(239 68 68/.14)}50%{box-shadow:0 0 0 7px rgb(239 68 68/.03)}}
+.admin-section{margin:16px 0;padding:22px}
+.admin-section h2{margin-bottom:16px}
+.admin th,.admin td{vertical-align:middle}
+.trust-grid,.plan-grid{align-items:stretch}
+.trust-item,.plan-card{height:100%}
+.order-detail-link{display:inline-flex;align-items:center;min-height:38px;padding:7px 16px;border-radius:999px;background:#eff6ff;border:1px solid #bfdbfe;color:#2563eb;text-decoration:none;font-weight:700;font-size:.9rem;white-space:nowrap}
+.order-detail-link:hover{background:#dbeafe;text-decoration:none}
+@media (max-width:640px){section{padding:18px}.metric{min-height:118px;padding:16px}}
+/* ===== v42 参考稿排版布局（只改布局间距，不换底色配色） ===== */
+main{max-width:1120px;display:flex;flex-direction:column;gap:24px}
+main>h1{margin:0}
+main>section,main>.admin-section{margin:0}
+section{padding:24px 26px;scroll-margin-top:16px}
+.metric-grid{grid-template-columns:repeat(auto-fit,minmax(160px,1fr))}
+@media (max-width:760px){main{gap:18px}section{padding:20px 18px}}
+@media (max-width:560px){main{gap:16px}}
+/* ===== v43 对称布局重构：只改布局，不改内容/配色/文案 ===== */
+/* 顶栏与主内容同一居中轴 */
+.topbar,main{width:calc(100% - 32px);max-width:1120px;margin-inline:auto}
+.admin .topbar,.admin main{max-width:1280px}
+/* 主内容纵向流与区块等宽 */
+main{display:flex;flex-direction:column;gap:24px}
+main>section,main>.admin-section{width:100%;margin:0;padding:24px 26px}
+/* 步骤条居中 */
+.steps{justify-content:center}
+/* 服务保障 2x2 等宽 */
+.trust-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+/* 套餐桌面 4 列等宽（7 项为 4+3，列宽一致） */
+.plan-grid{grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}
+/* 收款二维码等宽双栏整体居中 */
+.qr-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;max-width:720px;margin-inline:auto}
+/* 订单/账号信息 3 列 */
+.kv-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:16px 20px}
+/* 后台指标卡 4 列 */
+.metric-grid{grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
+/* 后台 240px 侧栏 + 自适应内容，整体居中 */
+.admin-layout{grid-template-columns:240px minmax(0,1fr);gap:24px;align-items:start;max-width:1280px;margin-inline:auto;width:100%}
+/* 响应式断点：列数整数退化 */
+@media (max-width:1080px){
+  .plan-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+@media (max-width:900px){
+  .admin-layout{grid-template-columns:minmax(0,1fr)}
+  .metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .kv-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media (max-width:760px){
+  main{gap:18px}
+  main>section,main>.admin-section{padding:20px 18px}
+  .plan-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .trust-grid{grid-template-columns:minmax(0,1fr)}
+  .qr-grid{grid-template-columns:minmax(0,1fr);max-width:420px}
+  .metric-grid{grid-template-columns:minmax(0,1fr)}
+  .kv-grid{grid-template-columns:minmax(0,1fr)}
+}
+@media (max-width:560px){
+  main{gap:16px}
+  .plan-grid{grid-template-columns:minmax(0,1fr)}
+}
+/* ===== v44 重新设计：信息层级 / 商业转化 / 操作效率（保留原配色与功能） ===== */
+main>h1{font-size:clamp(1.6rem,4vw,2.1rem)}
+section{border-radius:20px}
+.buy-hero{padding:28px 30px;border-radius:24px;color:#fff;background:linear-gradient(135deg,#2563eb,#7c3aed);box-shadow:0 20px 44px -18px rgb(79 70 229/.55)}
+.buy-hero .eyebrow{margin:0 0 8px;font-size:.78rem;font-weight:800;letter-spacing:.12em;opacity:.85}
+.buy-hero h2{margin:0 0 10px;font-size:clamp(1.5rem,4vw,2.2rem);line-height:1.2;letter-spacing:-.02em}
+.buy-hero p{margin:0;max-width:56ch;color:rgb(255 255 255/.88)}
+.buy-hero .steps{margin:20px 0 0}
+.buy-hero .steps li{background:rgb(255 255 255/.16);color:#fff;border:1px solid rgb(255 255 255/.28)}
+.buy-hero .steps li[aria-current=step]{background:#fff;color:#4338ca;box-shadow:none}
+.trust-grid{grid-template-columns:repeat(4,minmax(0,1fr))}
+.checkout-layout{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(300px,.95fr);gap:24px;align-items:start}
+.checkout-main{min-width:0}
+.checkout-side{position:sticky;top:84px;min-width:0;padding:22px;border:1.5px solid var(--primary);border-radius:20px;background:var(--primary-soft);box-shadow:var(--shadow-md)}
+.checkout-side h2{font-size:1.05rem}
+.checkout-side .qr-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:14px 0}
+.checkout-side .qr-card{padding:12px;background:var(--bg-elevated)}
+.checkout-side .qr-card h2{font-size:.92rem;margin-bottom:8px}
+.checkout-side button[type=submit]{width:100%;min-height:52px;font-size:1rem}
+.step-block{margin:0 0 26px}
+.step-block:last-child{margin-bottom:0}
+.step-title{display:flex;align-items:center;gap:10px;margin:0 0 14px;font-size:1.02rem;font-weight:750}
+.step-no{flex:none;display:grid;place-items:center;width:28px;height:28px;border-radius:50%;background:linear-gradient(135deg,var(--primary),#7c3aed);color:#fff;font-size:.85rem;font-weight:800}
+.step-hint{margin:-6px 0 14px 38px;color:var(--text-muted);font-size:.875rem}
+.plan-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+.plan-card{flex-direction:column;gap:6px;padding:20px 18px 16px}
+.plan-card input{position:absolute;top:14px;right:14px;margin:0;width:18px;height:18px}
+.plan-name{font-size:.95rem;font-weight:750;padding-right:26px}
+.plan-traffic{font-size:1.7rem;font-weight:850;letter-spacing:-.03em;line-height:1.1}
+.plan-traffic small{font-size:.85rem;font-weight:650;color:var(--text-muted)}
+.plan-meta{color:var(--text-secondary);font-size:.85rem;font-weight:500}
+.plan-price{margin-top:auto;padding-top:10px;font-size:1.35rem;font-weight:850;color:var(--primary)}
+.plan-price small{font-size:.8rem;font-weight:600;color:var(--text-muted)}
+.assurance{margin:14px 0 0;padding:0;list-style:none;color:var(--text-secondary);font-size:.85rem;line-height:1.9}
+.order-hero{padding:28px 30px;border-radius:24px;text-align:center;border:1px solid var(--border);background:var(--bg-elevated);box-shadow:var(--shadow-sm)}
+.order-hero .order-hero-icon{font-size:44px;line-height:1.2}
+.order-hero h2{margin:8px 0;font-size:1.45rem}
+.order-hero p{color:var(--text-secondary);max-width:52ch;margin:0 auto}
+.order-timeline{display:flex;justify-content:center;gap:8px;flex-wrap:wrap;margin:20px 0 0;padding:0;list-style:none}
+.order-timeline li{padding:7px 14px;border-radius:999px;background:var(--bg-subtle);color:var(--text-muted);font-size:.82rem;font-weight:650}
+.order-timeline li.done{background:var(--success-soft);color:var(--success-fg)}
+.order-timeline li.now{background:linear-gradient(135deg,var(--primary),#7c3aed);color:#fff}
+.status-chip{display:inline-flex;align-items:center;gap:6px;padding:3px 11px;border-radius:999px;font-size:.8rem;font-weight:700;white-space:nowrap;background:var(--bg-subtle);color:var(--text-secondary)}
+.status-chip::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+.status-chip--pending{background:#fee2e2;color:#b91c1c}
+.status-chip--active,.status-chip--approved{background:var(--success-soft);color:var(--success-fg)}
+.status-chip--disabled,.status-chip--rejected{background:var(--warning-soft);color:var(--warning-fg)}
+.admin .actions a,.admin .actions button{vertical-align:middle}
+@media (max-width:1080px){.trust-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.plan-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media (max-width:900px){.checkout-layout{grid-template-columns:minmax(0,1fr)}.checkout-side{position:static}.plan-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:760px){.buy-hero,.order-hero{padding:22px 20px}.trust-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.checkout-side .qr-grid{grid-template-columns:repeat(2,minmax(0,1fr));max-width:none}}
+@media (max-width:560px){.plan-grid{grid-template-columns:minmax(0,1fr)}.trust-grid{grid-template-columns:minmax(0,1fr)}.checkout-side .qr-grid{grid-template-columns:minmax(0,1fr)}}
+/* ===== v46 整体重设计（克制版）：层级清楚、间距统一、国家适中突出 ===== */
+main{gap:20px;padding:24px 0 56px}
+main>section{padding:24px;border-radius:16px}
+.buy-hero{padding:24px 28px;border-radius:18px;box-shadow:0 14px 32px -18px rgb(79 70 229/.45)}
+.buy-hero h2{font-size:clamp(1.35rem,3vw,1.75rem);margin-bottom:6px}
+.buy-hero .steps{justify-content:flex-start;margin-top:16px}
+.trust-grid{gap:12px;margin:0}
+.trust-item{padding:14px;gap:10px;border-radius:12px}
+.trust-icon{width:36px;height:36px;font-size:16px;border-radius:10px}
+.trust-item strong{font-size:.9rem}
+.trust-item small{font-size:.8rem}
+.checkout-layout{grid-template-columns:minmax(0,1.5fr) minmax(300px,.9fr);gap:20px}
+.checkout-side{padding:20px;border:1px solid var(--border-strong);border-radius:16px;background:var(--bg-subtle)}
+.checkout-side button[type=submit]{min-height:48px}
+.step-block{margin:0 0 22px}
+.step-title{margin-bottom:12px;font-size:1rem}
+.step-no{width:26px;height:26px;font-size:.8rem}
+.step-hint{margin-left:36px}
+.plan-grid{gap:12px;margin:0}
+.plan-card{padding:16px 16px 14px;border-radius:14px}
+.plan-traffic{font-size:1.45rem}
+.plan-price{font-size:1.2rem;padding-top:8px}
+.country-field{max-width:520px}
+.country-label{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:0 0 8px}
+.country-label label{margin:0;font-size:.92rem;font-weight:700}
+.country-label span{color:var(--text-muted);font-size:.82rem;font-weight:500}
+.country-select{min-height:52px;padding:12px 40px 12px 14px;border:1.5px solid var(--border-strong);border-radius:12px;background:var(--bg-elevated);font-size:1.05rem;font-weight:650;line-height:1.35;cursor:pointer}
+.country-select:invalid{color:var(--text-muted);font-weight:600}
+.country-select:focus{border-color:var(--primary);box-shadow:0 0 0 3px rgb(79 70 229/.16)}
+.order-hero{padding:24px;border-radius:18px}
+.assurance{line-height:1.75}
+@media(max-width:760px){main{gap:16px}main>section{padding:20px 18px}.buy-hero{padding:20px}.country-field{max-width:none}}
+
+/* ===== v48 板块拆分重排：订单摘要/订单卡分区/后台分组与决策区（配色沿用 v46） ===== */
+.order-summary{margin:0 0 18px;padding:16px;border:1px solid var(--border-strong);border-radius:14px;background:var(--bg-elevated)}
+.order-summary h3{margin:0 0 10px;font-size:.95rem}
+.sum-plan{display:none}
+.sum-plan--default{display:block}
+.sum-row{display:flex;justify-content:space-between;align-items:baseline;gap:14px;padding:7px 0;border-bottom:1px dashed var(--border);font-size:.9rem}
+.sum-row span{color:var(--text-muted);flex:none}
+.sum-row strong{text-align:right;overflow-wrap:anywhere}
+.sum-total strong{font-size:1.35rem;color:var(--primary)}
+.sum-country-ok{display:none}
+.order-summary--country-ok .sum-country-none{display:none}
+.order-summary--country-ok .sum-country-ok{display:flex}
+.checkout-form:has(select.country-select:valid) .sum-country-none{display:none}
+.checkout-form:has(select.country-select:valid) .sum-country-ok{display:flex}
+.sum-note{margin:10px 0 0;color:var(--text-muted);font-size:.82rem;line-height:1.55}
+.trust-grid--after{margin:20px 0 0}
+.order-detail-card .eyebrow{margin:0 0 4px;color:var(--text-muted);font-size:.75rem;font-weight:750;letter-spacing:.08em}
+.order-detail-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap;margin-bottom:16px}
+.order-detail-head h2{margin:0;font-size:1.2rem}
+.order-detail-amount{text-align:right}
+.order-detail-amount span{display:block;color:var(--text-muted);font-size:.8rem}
+.order-detail-amount strong{font-size:1.5rem;color:var(--primary)}
+.order-list{display:flex;flex-direction:column;gap:14px}
+.order-entry{padding:18px;border:1px solid var(--border);border-radius:14px;background:var(--bg-elevated)}
+.admin-nav-group{margin:10px 6px 2px;color:var(--text-muted);font-size:.72rem;font-weight:750;letter-spacing:.08em}
+.admin-nav-group:first-child{margin-top:2px}
+.admin-subhead{margin:20px 0 10px;font-size:.95rem}
+.admin-subhead:first-of-type{margin-top:6px}
+.admin-clear{margin:6px 0 0;padding:12px 14px;border:1px solid var(--border);border-radius:10px;background:var(--success-soft);color:var(--success-fg);font-weight:600;font-size:.9rem}
+.decision-panel{border-color:var(--danger)}
+.decision-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin:0 0 16px}
+.decision-grid>div{padding:12px 14px;border:1px solid var(--border);border-radius:10px;background:var(--bg-subtle)}
+.decision-grid dt{color:var(--text-muted);font-size:.78rem;font-weight:650;margin-bottom:3px}
+.decision-grid dd{margin:0;font-weight:700;overflow-wrap:anywhere}
+.decision-actions{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.summary-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:0}
+.summary-strip>div{padding:14px 16px;border:1px solid var(--border);border-radius:12px;background:var(--bg-subtle)}
+.summary-strip dt{color:var(--text-muted);font-size:.78rem;font-weight:650;margin-bottom:3px}
+.summary-strip dd{margin:0;font-weight:750;font-size:1.05rem;overflow-wrap:anywhere}
+.summary-strip dd.sub{font-size:.82rem;color:var(--text-muted);font-weight:500}
+@media(max-width:760px){.order-detail-amount{text-align:left}}
+
+/* ===== v49：整体底色按 v45（浅底+靛紫光晕）/ 国家选择在套餐上面 ===== */
+body{background:#f8fafc;color:#0f172a}
+body::before{background:radial-gradient(ellipse 80% 50% at 50% -20%,rgb(79 70 229 / .12),transparent),radial-gradient(ellipse 60% 40% at 100% 0%,rgb(139 92 246 / .08),transparent)}
+section{background:#ffffff;border-color:#e2e8f0}
+.checkout-side{border:1.5px solid #2563eb;background:#eff6ff}
+.checkout-side .qr-card{background:#ffffff}
+.step-block--country{padding:18px;border:1.5px solid #bfdbfe;border-radius:16px;background:linear-gradient(145deg,#eff6ff,#f5f3ff)}
+.step-block--country .country-field{max-width:none}
+.step-block--country .country-select{border-color:#93c5fd;background:#ffffff}
+.order-summary{background:#ffffff}
+@media(prefers-color-scheme:dark){body{background:#0b1220;color:#f1f5f9}section{background:#111a2e;border-color:#1e293b}.checkout-side{background:#1e1b4b;border-color:#4338ca}.checkout-side .qr-card{background:#111a2e}.step-block--country{background:linear-gradient(145deg,#1e1b4b,#111a2e);border-color:#4338ca}.step-block--country .country-select{background:#111a2e;border-color:#475569}.order-summary{background:#111a2e}}
+/* ===== v50 全球500强式商业化：企业级层级/信任/转化（底色沿用 v45） ===== */
+:root{--shadow-card:0 1px 2px rgb(15 23 42/.05),0 12px 32px -16px rgb(15 23 42/.18);--shadow-cta:0 12px 24px -10px rgb(79 70 229/.65)}
+body{letter-spacing:.01em}
+.topbar{border-bottom:1px solid rgb(226 232 240/.9)}
+.brand{font-weight:850;letter-spacing:-.02em}
+main>section{border-radius:18px;box-shadow:var(--shadow-card)}
+main>h1{font-weight:850;letter-spacing:-.03em}
+.buy-hero{position:relative;overflow:hidden;padding:32px 34px;border-radius:22px;background:radial-gradient(560px 260px at 92% -30%,rgb(255 255 255/.28),transparent 60%),radial-gradient(420px 220px at -10% 120%,rgb(56 189 248/.35),transparent 60%),linear-gradient(135deg,#1d4ed8,#6d28d9 62%,#9333ea);box-shadow:0 24px 48px -20px rgb(79 70 229/.6)}
+.buy-hero h2{font-weight:850}
+.country-banner{display:grid;grid-template-columns:minmax(190px,.72fr) minmax(0,1.28fr);column-gap:30px;align-items:center;margin:0 0 22px;padding:20px 22px;border:1.5px solid #93c5fd;border-radius:18px;background:linear-gradient(120deg,#eff6ff,#eef2ff 55%,#f5f3ff);box-shadow:0 14px 30px -18px rgb(37 99 235/.55)}
+.country-banner .step-title{margin:0;font-size:1.08rem;font-weight:850}
+.country-banner .step-hint{grid-column:1;margin:6px 0 0 38px}
+.country-banner .country-field{grid-column:2;grid-row:1/span 2;max-width:none;width:100%}
+.country-banner .country-select{min-height:56px;font-size:1.08rem;font-weight:750;border-color:#93c5fd;border-radius:14px;box-shadow:inset 0 1px 0 #fff,0 8px 20px -12px rgb(37 99 235/.5)}
+.country-banner .country-select:focus{border-color:#2563eb;box-shadow:0 0 0 4px rgb(37 99 235/.18)}
+.plan-card{border-radius:16px;transition:border-color .18s,box-shadow .18s,transform .18s}
+.plan-card:hover{transform:translateY(-3px);box-shadow:0 16px 32px -18px rgb(79 70 229/.45)}
+.plan-card:has(input:checked){border-color:#4f46e5;box-shadow:0 0 0 3px rgb(79 70 229/.18),0 16px 32px -18px rgb(79 70 229/.5)}
+.plan-price{font-variant-numeric:tabular-nums}
+.checkout-side{border-radius:18px;box-shadow:var(--shadow-card)}
+.checkout-side button[type=submit]{border-radius:14px;font-weight:800;box-shadow:var(--shadow-cta)}
+.order-summary{border-radius:16px}
+.trust-item{border-radius:14px;transition:transform .18s,box-shadow .18s}
+.trust-item:hover{transform:translateY(-2px);box-shadow:var(--shadow-card)}
+button,.btn{font-weight:750}
+button:focus-visible,.btn:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid rgb(79 70 229/.35);outline-offset:2px}
+.metric{border-radius:16px;box-shadow:var(--shadow-card)}
+.admin-nav a[aria-current=page]{box-shadow:var(--shadow-cta)}
+@media(max-width:760px){.country-banner{grid-template-columns:minmax(0,1fr);row-gap:12px;padding:18px}.country-banner .step-hint{grid-column:1;margin-left:38px}.country-banner .country-field{grid-column:1;grid-row:auto}.buy-hero{padding:24px 20px}}
+@media(prefers-color-scheme:dark){.country-banner{background:linear-gradient(120deg,#1e1b4b,#111a2e);border-color:#4338ca}.country-banner .country-select{background:#111a2e;border-color:#475569}}
+@media(prefers-reduced-motion:reduce){.plan-card,.trust-item{transition:none}.plan-card:hover,.trust-item:hover{transform:none}}
 </style>
 </head><body class="${escapeHTML(pageClass)}">
 ${topbar}
@@ -1263,15 +1516,30 @@ __name(simplePage, "simplePage");
 function adminPage(title, active, body, cfg) {
   const warning = cfg && !cfg.adminPassword ? '<p class="admin-warning" role="alert">\u5C1A\u672A\u8BBE\u7F6E ADMIN \u7BA1\u7406\u5458\u5BC6\u7801\uFF1A\u540E\u53F0\u76EE\u524D\u53EA\u9760 URL \u91CC\u7684\u7AD9\u957F UUID \u4FDD\u62A4\u3002\u8BF7\u5728 Cloudflare Worker \u8BBE\u7F6E\u4E2D\u6DFB\u52A0 ADMIN\uFF08\u5EFA\u8BAE\u7528\u5BC6\u94A5\u7C7B\u578B\uFF09\uFF0C\u8BBE\u7F6E\u540E\u540E\u53F0\u8FD8\u9700\u8981\u767B\u5F55\u5BC6\u7801\u3002</p>' : "";
   const base = cfg && cfg.uuid ? "/" + cfg.uuid + "/admin/" : "";
-  const nav = [["dashboard", "\u4EEA\u8868\u76D8"], ["users", "\u7528\u6237\u4E0E\u8BA2\u5355"], ["nodes", "\u8282\u70B9\u7BA1\u7406"], ["audit", "\u5BA1\u8BA1\u65E5\u5FD7"]].map(([key, label]) => '<a href="' + base + (key === "dashboard" ? "users" : key) + '"' + (key === active ? ' aria-current="page"' : "") + ">" + label + "</a>").join("");
+  const navItem = ([key, label]) => '<a href="' + base + key + '"' + (key === active ? ' aria-current="page"' : "") + ">" + label + "</a>";
+  const nav = '<p class="admin-nav-group">经营</p>' + [["users", "用户与订单"]].map(navItem).join("")
+    + '<p class="admin-nav-group">系统</p>' + [["nodes", "节点管理"], ["audit", "审计日志"]].map(navItem).join("");
   const shell = '<div class="admin-layout"><aside class="admin-sidebar"><header class="admin-head"><div><p class="admin-brand">全球优选节点</p><p>\u7AD9\u957F\u63A7\u5236\u53F0 \xB7 ' + escapeHTML(title) + '</p></div><span class="muted">Cloudflare Worker</span></header><nav class="admin-nav" aria-label="\u7BA1\u7406\u5BFC\u822A">' + nav + '</nav></aside><div class="admin-content">' + warning + body + "</div></div>";
   return simplePage(title, shell, "'none'", "", "admin");
 }
 __name(adminPage, "adminPage");
 function adminMetrics(items) {
+  const rank = { "待处理": 0, "收入统计": 1, "订单总数": 2, "已开通": 3, "用户总数": 4, "正常用户": 5, "剩余总流量": 6 };
+  const sorted = [...items].sort((a, b) => (rank[a[0]] ?? 99) - (rank[b[0]] ?? 99));
   const icons = { "用户总数": "👥", "正常用户": "✅", "剩余总流量": "📊", "订单总数": "🧾", "待处理": "⏳", "已开通": "🚀", "收入统计": "💰", "节点总数": "🌐", "24 小时内正常": "🟢", "24 小时内异常": "🔴", "记录数": "📝", "显示范围": "📅" };
-  const grid = `<div class="metric-grid">${items.map(([label, value]) => `<div class="metric"><span class="metric-icon" aria-hidden="true">${icons[label] || "📈"}</span><span>${escapeHTML(label)}</span><strong>${escapeHTML(String(value))}</strong></div>`).join("")}</div>`;
-  return `<section class="admin-section"><h2>数据统计</h2>${grid}</section>`;
+  const card = ([label, value]) => { const alert = label === "待处理" && Number(value) > 0; return `<div class="metric${alert ? " metric--alert" : ""}"${alert ? ' role="alert"' : ""}><span class="metric-icon" aria-hidden="true">${alert ? "🚨" : icons[label] || "📈"}</span><span>${escapeHTML(label)}${alert ? '<span class="metric-alert-badge">需处理</span>' : ""}</span><strong>${escapeHTML(String(value))}</strong></div>`; };
+  const groups = [["经营概览", ["待处理", "收入统计", "订单总数", "已开通"]], ["客户概览", ["用户总数", "正常用户", "剩余总流量"]], ["系统概览", ["节点总数", "24 小时内正常", "24 小时内异常", "记录数", "显示范围"]]];
+  const used = new Set();
+  const sections = [];
+  for (const [title, labels] of groups) {
+    const groupItems = sorted.filter(([label]) => labels.includes(label));
+    if (!groupItems.length) continue;
+    groupItems.forEach(([label]) => used.add(label));
+    sections.push(`<section class="admin-section"><h2>${title}</h2><div class="metric-grid">${groupItems.map(card).join("")}</div></section>`);
+  }
+  const rest = sorted.filter(([label]) => !used.has(label));
+  if (rest.length) sections.push(`<section class="admin-section"><h2>数据统计</h2><div class="metric-grid">${rest.map(card).join("")}</div></section>`);
+  return sections.join("");
 }
 __name(adminMetrics, "adminMetrics");
 function redirect303(location) {
@@ -1302,58 +1570,98 @@ function myOrdersCookie(ids) {
   return MY_ORDERS_COOKIE + "=" + value + "; HttpOnly; Path=/; SameSite=Lax; Secure; Max-Age=" + MY_ORDERS_MAX_AGE;
 }
 __name(myOrdersCookie, "myOrdersCookie");
-async function renderMyOrders(request, db) {
-  const e = escapeHTML;
-  const ids = parseMyOrders(request);
-  const empty = '<section style="text-align:center;padding:40px 24px"><div style="font-size:40px" aria-hidden="true">\u{1F512}</div><h2>暂无订单记录</h2><p><small>购买后订单会保存在本浏览器，可在此查看开通状态。</small></p><p><a href="/buy"><button type="button">去购买流量</button></a></p></section>';
-  if (!ids.length) return simplePage("我的订单", empty);
+var ORDER_STATUS_TEXT = { pending: "待确认", active: "已开通", approved: "已开通", rejected: "已拒绝" };
+function orderStatusText(status) {
+  return ORDER_STATUS_TEXT[status] || String(status || "");
+}
+__name(orderStatusText, "orderStatusText");
+function normalizeOrderRow(row) {
+  if (!row) return null;
+  return {
+    id: String(row.id || ""),
+    plan_label: String(row.plan_label || ""),
+    traffic_gb: Number(row.traffic_gb),
+    days: Number(row.days),
+    price_cny: Number(row.price_cny),
+    amount_cny: Number(row.amount_cny),
+    country: String(row.country || ""),
+    status: String(row.status || ""),
+    buyer_txn: String(row.buyer_txn || ""),
+    created_ms: Number(row.created_ms),
+    activated_ms: row.activated_ms == null ? null : Number(row.activated_ms),
+    uuid: row.uuid || null
+  };
+}
+__name(normalizeOrderRow, "normalizeOrderRow");
+async function loadOrdersByIds(db, ids) {
   const orders = [];
   for (const id of ids) {
     let order = null;
     try { order = await getOrder(db, id); } catch (error) { throw storageError(error); }
     if (order) orders.push(order);
   }
-  if (!orders.length) return simplePage("我的订单", empty);
-  const statusText = { pending: "待确认", active: "已开通", approved: "已开通", rejected: "已拒绝" };
-  const rows = orders.map((o) => '<section><dl class="kv-grid">'
-    + '<div><dt>订单号</dt><dd>' + e(o.id.slice(0, 10)) + '…' + e(o.id.slice(-6)) + '</dd></div>'
-    + '<div><dt>套餐</dt><dd>' + e(o.plan_label) + ' · ' + o.traffic_gb + 'G / ' + o.days + '天</dd></div>'
-    + '<div><dt>国家</dt><dd>' + e(countryLabel(o.country)) + '</dd></div>'
-    + '<div><dt>金额</dt><dd>¥' + o.amount_cny + '</dd></div>'
-    + '<div><dt>状态</dt><dd>' + e(statusText[o.status] || o.status) + '</dd></div>'
-    + '<div><dt>下单时间</dt><dd>' + e(formatBeijing(o.created_ms)) + '</dd></div>'
-    + '</dl><p style="margin-top:14px"><a class="btn" href="/order/' + e(o.id) + '">查看订单</a>'
-    + (o.status === "active" && o.uuid ? ' <a class="btn secondary" href="/' + e(o.uuid) + '">我的流量页</a>' : '')
-    + '</p></section>').join("");
-  const res = simplePage("我的订单", rows + '<p><small>订单记录保存在本浏览器 90 天；换设备请使用下单后的订单链接。</small></p>');
-  res.headers.set("Set-Cookie", myOrdersCookie(orders.map((o) => o.id)));
-  return res;
+  return orders;
+}
+__name(loadOrdersByIds, "loadOrdersByIds");
+// 流量页「我的订单」段的数据：本账号关联订单 + 本浏览器 Cookie 记住的订单
+// （含待确认的续费单），按订单号去重、新单在前。查不到订单不挡流量/节点显示。
+async function loadAccountOrders(request, db, account) {
+  if (!account || account.source !== "user") return [];
+  const byId = new Map();
+  try {
+    const { results } = await db.prepare(`SELECT id, plan_label, traffic_gb, days, price_cny, amount_cny,
+      country, status, buyer_txn, created_ms, activated_ms, uuid FROM orders WHERE uuid = ? ORDER BY created_ms DESC`).bind(account.uuid).all();
+    for (const row of results || []) {
+      const order = normalizeOrderRow(row);
+      if (order && order.id) byId.set(order.id, order);
+    }
+  } catch {}
+  try {
+    for (const order of await loadOrdersByIds(db, parseMyOrders(request))) {
+      if (!byId.has(order.id)) byId.set(order.id, order);
+    }
+  } catch {}
+  return [...byId.values()].sort((a, b) => (b.created_ms || 0) - (a.created_ms || 0)).slice(0, 20);
+}
+__name(loadAccountOrders, "loadAccountOrders");
+// 客户一页入口：已开通直达流量页对应锚点段（概览/购买/节点/订单）；
+// 只有待确认订单时进订单等待页（自动刷新，开通后自动跳流量页）；
+// 还没有账号时购买段进购买页，订单/节点段显示空状态说明。
+async function renderCustomerEntry(request, db, anchor) {
+  const e = escapeHTML;
+  const target = ["overview", "buy", "nodes", "orders"].includes(anchor) ? anchor : "overview";
+  const orders = await loadOrdersByIds(db, parseMyOrders(request));
+  const renew = (res) => {
+    if (orders.length) res.headers.set("Set-Cookie", myOrdersCookie(orders.map((o) => o.id)));
+    return res;
+  };
+  const jump = (location) => renew(new Response(null, { status: 302, headers: { Location: location, "Cache-Control": "no-store" } }));
+  const active = orders.find((o) => (o.status === "active" || o.status === "approved") && o.uuid && UUID_RE.test(String(o.uuid).toLowerCase()));
+  if (active) return jump("/" + String(active.uuid).toLowerCase() + "#" + target);
+  if (target === "buy") return jump("/buy");
+  const pending = orders.find((o) => o.status === "pending");
+  if (pending) return jump("/order/" + pending.id);
+  if (orders.length) {
+    const rows = orders.map((o) => '<section class="order-entry"><div class="order-detail-head"><div><p class="eyebrow">' + e(orderStatusText(o.status)) + '</p><h2>' + e(o.plan_label) + ' · ' + o.traffic_gb + 'G / ' + o.days + '天</h2></div><div class="order-detail-amount"><span>金额</span><strong>¥' + o.amount_cny + '</strong></div></div><dl class="kv-grid">'
+      + '<div><dt>国家</dt><dd>' + e(countryLabel(o.country)) + '</dd></div>'
+      + '<div><dt>下单时间</dt><dd>' + e(formatBeijing(o.created_ms)) + '</dd></div>'
+      + '<div><dt>订单号</dt><dd>' + e(o.id.slice(0, 10)) + '…' + e(o.id.slice(-6)) + '</dd></div>'
+      + '</dl><p style="margin-top:14px"><a class="btn" href="/order/' + e(o.id) + '">查看订单</a> <a class="btn secondary" href="/buy">重新购买</a></p></section>').join("");
+    return renew(simplePage("我的订单", rows + '<p><small>订单记录保存在本浏览器 90 天；换设备请使用下单后的订单链接。</small></p>'));
+  }
+  if (target === "orders")
+    return simplePage("我的订单", '<section style="text-align:center;padding:40px 24px"><div style="font-size:40px" aria-hidden="true">🔒</div><h2>暂无订单记录</h2><p><small>购买后订单会保存在本浏览器，开通后订单、流量与节点都在同一个页面查看。</small></p><p><a href="/buy"><button type="button">去购买流量</button></a></p></section>');
+  if (target === "nodes")
+    return simplePage("我的订阅节点", '<section style="text-align:center;padding:40px 24px"><div style="font-size:40px" aria-hidden="true">🔒</div><h2>暂无已开通的订阅节点</h2><p><small>购买并开通后，会直接进入流量页，订单、流量与节点都在同一个页面。订单记录保存在本浏览器 90 天；换设备请使用下单后的订单链接。</small></p><p><a href="/buy"><button type="button">去购买流量</button></a> <a href="/dashboard/orders"><button type="button" class="secondary">我的订单</button></a></p></section>');
+  return jump("/buy");
+}
+__name(renderCustomerEntry, "renderCustomerEntry");
+async function renderMyOrders(request, db) {
+  return renderCustomerEntry(request, db, "orders");
 }
 __name(renderMyOrders, "renderMyOrders");
 async function renderMySubscription(request, db) {
-  const ids = parseMyOrders(request);
-  const empty = '<section style="text-align:center;padding:40px 24px"><div style="font-size:40px" aria-hidden="true">\u{1F512}</div><h2>暂无已开通的订阅节点</h2><p><small>购买并开通后，节点会显示在这里。订单记录保存在本浏览器 90 天；换设备请使用下单后的订单链接。</small></p><p><a href="/buy"><button type="button">去购买流量</button></a> <a href="/dashboard/orders"><button type="button" class="secondary">我的订单</button></a></p></section>';
-  if (!ids.length) return simplePage("我的订阅节点", empty);
-  const orders = [];
-  for (const id of ids) {
-    let order = null;
-    try { order = await getOrder(db, id); } catch (error) { throw storageError(error); }
-    if (order) orders.push(order);
-  }
-  if (!orders.length) return simplePage("我的订阅节点", empty);
-  const active = orders.find((o) => (o.status === "active" || o.status === "approved") && o.uuid && UUID_RE.test(String(o.uuid).toLowerCase()));
-  if (active) {
-    const res = new Response(null, { status: 302, headers: { Location: "/" + String(active.uuid).toLowerCase(), "Cache-Control": "no-store" } });
-    res.headers.set("Set-Cookie", myOrdersCookie(orders.map((o) => o.id)));
-    return res;
-  }
-  const pending = orders.find((o) => o.status === "pending");
-  const body = pending
-    ? '<section style="text-align:center;padding:40px 24px"><div style="font-size:40px" aria-hidden="true">\u23F3</div><h2>订单待确认</h2><p><small>商家确认收款开通后，刷新本页即可进入我的流量页查看节点。</small></p><p><a href="/order/' + escapeHTML(pending.id) + '"><button type="button">查看订单</button></a> <a href="/dashboard/orders"><button type="button" class="secondary">我的订单</button></a></p></section>'
-    : empty;
-  const res = simplePage("我的订阅节点", body);
-  res.headers.set("Set-Cookie", myOrdersCookie(orders.map((o) => o.id)));
-  return res;
+  return renderCustomerEntry(request, db, "nodes");
 }
 __name(renderMySubscription, "renderMySubscription");
 async function handlePublic(request, env, cfg, url, parts) {
@@ -1392,6 +1700,20 @@ async function paymentQrResponse(request, env, provider) {
   });
 }
 __name(paymentQrResponse, "paymentQrResponse");
+
+// 购买板块订单摘要：付款面板顶部回显套餐/国家/应付金额。
+// 纯 CSS :has() 随套餐单选与国家下拉切换（无 JS，不改 CSP）；
+// 不支持 :has 的浏览器显示服务端默认套餐/国家状态。
+function orderSummaryHtml(plans, selectedPlan, countrySelected) {
+  const e = escapeHTML;
+  const rows = (plans || []).map((p, i) => `<div class="sum-plan sum-plan-${i}${i === selectedPlan ? " sum-plan--default" : ""}"><div class="sum-row"><span>套餐</span><strong>${e(p.label)} · ${p.traffic_gb}G / ${p.days}天</strong></div><div class="sum-row sum-total"><span>应付金额</span><strong>¥${p.price_cny}</strong></div></div>`).join("");
+  return `<div class="order-summary${countrySelected ? " order-summary--country-ok" : ""}" aria-label="订单摘要"><h3>订单摘要</h3>${rows}<div class="sum-row sum-country-none"><span>节点国家</span><strong>尚未选择（第 1 步）</strong></div><div class="sum-row sum-country-ok"><span>节点国家</span><strong>已选择（见第 1 步）</strong></div><p class="sum-note">扫码时请按应付金额付款；金额与所选套餐不一致会影响商家确认。</p></div>`;
+}
+__name(orderSummaryHtml, "orderSummaryHtml");
+function orderSummaryCss(plans) {
+  return (plans || []).map((p, i) => `.checkout-form:has(input[name="plan"][value="${i}"]:checked) .sum-plan{display:none}.checkout-form:has(input[name="plan"][value="${i}"]:checked) .sum-plan-${i}{display:block}`).join("");
+}
+__name(orderSummaryCss, "orderSummaryCss");
 function renderBuyPage(cfg, url) {
   const e = escapeHTML;
   const countries = nodeCountries(cfg.nodes);
@@ -1399,21 +1721,16 @@ function renderBuyPage(cfg, url) {
   const planIndex = url.searchParams.has("plan") ? Number(url.searchParams.get("plan")) : 0;
   const selectedPlan = Number.isInteger(planIndex) && cfg.plans[planIndex] ? planIndex : 0;
   const countryCode = String(url.searchParams.get("country") || "").trim().toUpperCase();
-  const selectedCountry = countries.some((c) => c.code === countryCode) ? countryCode : countries[0].code;
+  const selectedCountry = countries.some((c) => c.code === countryCode) ? countryCode : "";
   const planTags = ["⚡体验卡","🎬流媒体","🤖AI解锁","⭐推荐 🎬流媒体+🤖AI","⚡高速大流量","📅长效优惠","👑全年高速"];
-  const planOptions = cfg.plans.map((p, i) => `<label class="plan-card${i === 3 ? " plan-card--hot" : ""}">${i === 3 ? '<span class="plan-badge">⭐ 最受欢迎</span>' : ""}<input type="radio" name="plan" value="${i}"${i === selectedPlan ? " checked" : ""}><span> ${e(p.label)} · ${p.traffic_gb}G / ${p.days}天 · ¥${p.price_cny}<br><small class="plan-tag">${planTags[i] || "⚡高速线路"}</small></span></label>`).join("");
-  const countryOptions = countries.map((c) => `<option value="${c.code}"${c.code === selectedCountry ? " selected" : ""}>${e(c.label)}</option>`).join("");
+  const planOptions = cfg.plans.map((p, i) => `<label class="plan-card${i === 3 ? " plan-card--hot" : ""}">${i === 3 ? '<span class="plan-badge">⭐ 最受欢迎</span>' : ""}<input type="radio" name="plan" value="${i}"${i === selectedPlan ? " checked" : ""} aria-label="${e(p.label)} ${p.traffic_gb}G ${p.days}天 ¥${p.price_cny}"><span class="plan-name">${e(p.label)}</span><span class="plan-traffic">${p.traffic_gb}<small> GB</small></span><span class="plan-meta">有效期 ${p.days} 天 · 约 ¥${p.traffic_gb ? (p.price_cny / p.traffic_gb).toFixed(2) : p.price_cny}/GB</span><span><small class="plan-tag">${planTags[i] || "⚡高速线路"}</small></span><span class="plan-price">¥${p.price_cny}<small> / ${p.days}天</small></span></label>`).join("");
+  const countryOptions = `<option value="" disabled${selectedCountry ? "" : " selected"}>请选择国家</option>` + countries.map((c) => `<option value="${c.code}"${c.code === selectedCountry ? " selected" : ""}>${e(c.label)}（${c.code}）</option>`).join("");
   const qr = `<div class="qr-grid" aria-label="选择支付方式">
       <article class="qr-card"><h2>支付宝</h2><img src="/payment-qr/alipay.jpg" alt="支付宝收款码"></article>
       <article class="qr-card"><h2>微信支付</h2><img src="/payment-qr/wechat.jpg" alt="微信支付收款码"></article>
     </div>` + (cfg.payQrUrl ? `<div class="qr qr-extra"><h2>备用收款码</h2><img src="${e(cfg.payQrUrl)}" alt="备用收款码"></div>` : "");
   const turnstile = cfg.turnstileSiteKey ? `<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer><\/script><div class="cf-turnstile" data-sitekey="${e(cfg.turnstileSiteKey)}"></div>` : "";
-  return simplePage("购买流量", `<ol class="steps" aria-label="购买步骤"><li aria-current="step">1. 选套餐</li><li>2. 扫码付款</li><li>3. 填写单号</li><li>4. 等待开通</li></ol><div class="trust-grid" aria-label="服务保障"><div class="trust-item"><span class="trust-icon" aria-hidden="true">🚀</span><span><strong>即时开通</strong><small>付款提交单号，商家确认后快速开通</small></span></div><div class="trust-item"><span class="trust-icon" aria-hidden="true">🎬</span><span><strong>流媒体解锁</strong><small>Netflix / YouTube 等流媒体流畅观看</small></span></div><div class="trust-item"><span class="trust-icon" aria-hidden="true">🤖</span><span><strong>AI 解锁</strong><small>ChatGPT 等 AI 服务稳定访问</small></span></div><div class="trust-item"><span class="trust-icon" aria-hidden="true">🛡️</span><span><strong>售后保障</strong><small>节点异常可联系商家处理，国家不加价</small></span></div></div><section><form method="post" action="/buy/order"><p>选择套餐：</p><div class="plan-grid">${planOptions}</div>
-  <label>国家<select name="country">${countryOptions}</select></label>
-  <p><small>请按所选套餐金额扫码付款。流量与有效期自商家确认开通时起算；国家不加价。</small></p>${qr}
-  <label>交易单号（必填，填微信/支付宝付款后的单号方便核对）<input name="buyer_txn" maxlength="128" autocomplete="off" required placeholder="填写微信/支付宝付款后的单号"></label>
-  ${turnstile}
-  <button type="submit">我已付款，提交订单</button></form></section>`, "'self' https:", turnstile ? "script-src https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com" : "");
+  return simplePage("购买流量", `<header class="buy-hero"><p class="eyebrow">全球优选节点</p><h2>选国家与套餐，扫码付款，确认后开通</h2><p>流媒体与 AI 解锁、高速线路、国家不加价。流量与有效期自商家确认开通时起算。</p><ol class="steps" aria-label="购买步骤"><li aria-current="step">1. 选国家与套餐</li><li>2. 扫码付款</li><li>3. 填写交易单号</li><li>4. 等待开通</li></ol></header><section id="buy"><style>${orderSummaryCss(cfg.plans)}</style><form class="checkout-form" method="post" action="/buy/order"><div class="step-block step-block--country country-banner"><h2 class="step-title"><span class="step-no">1</span>选择国家</h2><p class="step-hint">先选国家，节点按此生成；国家不加价。</p><div class="country-field"><div class="country-label"><label for="buy-country">节点国家</label><span>必填 · 不会默认美国</span></div><select class="country-select" id="buy-country" name="country" required>${countryOptions}</select></div></div><div class="checkout-layout"><div class="checkout-main"><div class="step-block"><h2 class="step-title"><span class="step-no">2</span>选择套餐</h2><p class="step-hint">按流量与有效期选，推荐款已标出；价格为套餐总价。</p><div class="plan-grid">${planOptions}</div></div></div><aside class="checkout-side" aria-label="付款与提交">${orderSummaryHtml(cfg.plans, selectedPlan, Boolean(selectedCountry))}<h2 class="step-title"><span class="step-no">3</span>扫码付款</h2><p><small>请按所选套餐金额扫码付款，支付宝或微信任选其一。</small></p>${qr}<h2 class="step-title"><span class="step-no">4</span>填写交易单号</h2><label>交易单号（必填）<input name="buyer_txn" maxlength="128" autocomplete="off" required placeholder="填写微信/支付宝付款后的单号"></label><p><small>填付款后的单号方便商家核对，提交后进入待确认页并自动刷新，开通后自动显示节点。</small></p>${turnstile}<button type="submit">我已付款，提交订单</button><ul class="assurance"><li>✓ 提交后保留订单页，开通自动跳转</li><li>✓ 订单记录保存在本浏览器 90 天</li><li>✓ 节点异常可联系商家处理</li></ul></aside></div></form></section><div class="trust-grid trust-grid--after" aria-label="服务保障"><div class="trust-item"><span class="trust-icon" aria-hidden="true">🚀</span><span><strong>即时开通</strong><small>付款提交单号，商家确认后快速开通</small></span></div><div class="trust-item"><span class="trust-icon" aria-hidden="true">🎬</span><span><strong>流媒体解锁</strong><small>Netflix / YouTube 等流媒体流畅观看</small></span></div><div class="trust-item"><span class="trust-icon" aria-hidden="true">🤖</span><span><strong>AI 解锁</strong><small>ChatGPT 等 AI 服务稳定访问</small></span></div><div class="trust-item"><span class="trust-icon" aria-hidden="true">🛡️</span><span><strong>售后保障</strong><small>节点异常可联系商家处理，国家不加价</small></span></div></div>`, "'self' https:", turnstile ? "script-src https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com" : "");
 }
 __name(renderBuyPage, "renderBuyPage");
 async function createOrderEndpoint(request, cfg, db, url) {
@@ -1428,7 +1745,7 @@ async function createOrderEndpoint(request, cfg, db, url) {
   const buyerTxn = String(form.get("buyer_txn") || "").trim().slice(0, 128);
   const plan = Number.isInteger(planIndex) ? cfg.plans[planIndex] : void 0;
   if (!plan) throw new PublicError("Invalid plan", 400);
-  if (!nodeCountries(cfg.nodes).some((c) => c.code === country)) throw new PublicError("Invalid country", 400);
+  if (!nodeCountries(cfg.nodes).some((c) => c.code === country)) throw new PublicError("请选择国家", 400);
   if (!buyerTxn) throw new PublicError("请填写交易单号（微信/支付宝付款后的单号）", 400);
   try {
     await checkRateLimit(db, "buy:" + clientIP(request), cfg.orderLimit, cfg.orderWindowMs);
@@ -1483,18 +1800,18 @@ async function renderOrderPage(request, cfg, db, url, orderId) {
     throw storageError(error);
   }
   if (!order) return response("Not found", 404);
-  const head = `<section><dl class="kv-grid">
-      <div><dt>订单号</dt><dd>${e(order.id)}</dd></div>
-      <div><dt>套餐</dt><dd>${e(order.plan_label)} · ${order.traffic_gb}G / ${order.days}天</dd></div>
+  const head = `<section class="order-detail-card"><div class="order-detail-head"><div><p class="eyebrow">订单</p><h2>${e(order.plan_label)} · ${order.traffic_gb}G / ${order.days}天</h2></div><div class="order-detail-amount"><span>应付金额</span><strong>¥${order.amount_cny}</strong></div></div><dl class="kv-grid">
+      <div><dt>状态</dt><dd>${e(orderStatusText(order.status))}</dd></div>
       <div><dt>国家</dt><dd>${e(countryLabel(order.country))}</dd></div>
-      <div><dt>金额</dt><dd>¥${order.amount_cny}</dd></div>
       ${order.buyer_txn ? `<div><dt>交易单号</dt><dd>${e(order.buyer_txn)}</dd></div>` : ""}
       <div><dt>下单时间</dt><dd>${e(formatBeijing(order.created_ms))}</dd></div>
+      ${order.activated_ms ? `<div><dt>开通时间</dt><dd>${e(formatBeijing(order.activated_ms))}</dd></div>` : ""}
+      <div><dt>订单号</dt><dd>${e(order.id)}</dd></div>
     </dl></section>`;
   if (order.status === "pending")
-    return simplePage("订单待确认", head + `<section><div class="empty-state"><div class="empty-state-icon" aria-hidden="true">⏳</div><h2>等待商家确认收款</h2><p><small>请保留此页面，页面每 10 秒自动刷新；商家确认后将自动显示直接节点，无需手动刷新。</small></p></div></section>`, "'none'", "", "", '<meta http-equiv="refresh" content="10">');
+    return simplePage("订单待确认", `<section class="order-hero"><div class="order-hero-icon" aria-hidden="true">⏳</div><h2>等待商家确认收款</h2><p>请保留此页面，页面每 10 秒自动刷新；商家确认开通后将自动进入我的流量页，订单、流量与节点都在同一个页面，无需手动刷新。</p><ol class="order-timeline" aria-label="订单进度"><li class="done">✓ 已提交订单</li><li class="now">商家确认收款</li><li>开通并显示节点</li></ol></section>` + head, "'none'", "", "", '<meta http-equiv="refresh" content="10">');
   if (order.status === "rejected")
-    return simplePage("订单未通过", head + `<section><div class="empty-state"><div class="empty-state-icon" aria-hidden="true">❌</div><h2>订单未通过审核</h2><p><small>如有疑问请联系商家。</small></p></div></section>`);
+    return simplePage("订单未通过", `<section class="order-hero"><div class="order-hero-icon" aria-hidden="true">❌</div><h2>订单未通过审核</h2><p>如有疑问请联系商家，并提供下方订单号与交易单号方便核对。</p><p style="margin-top:16px"><a class="btn" href="/buy">重新购买</a></p></section>` + head);
   let account = null;
   try {
     account = order.uuid ? await resolveAccount(db, cfg, order.uuid) : null;
@@ -1502,23 +1819,17 @@ async function renderOrderPage(request, cfg, db, url, orderId) {
     throw storageError(error);
   }
   if (!account) return simplePage("订单已开通", head + `<section><div class="empty-state"><div class="empty-state-icon" aria-hidden="true">⚠️</div><h2>账号未找到</h2><p><small>请联系商家处理。</small></p></div></section>`);
-  const usage = accountUsage(account);
-  const view = await singleNodeView(db, cfg, account);
-  const rcfg = view.rcfg;
-  const nodes = view.nodes;
-  const health = await getNodeHealth(db, cfg, nodes);
-  const nodeLinks = nodes.map((n) => { const uri = vlessURI(rcfg, url.hostname, n); return `<label>${e(n.name)}</label>${nodeQrCard(n.name, uri)}<input readonly value="${e(uri)}">${healthLine(health.get(nodeHealthKey(n)), { showMs: false })}`; }).join("");
-  return simplePage("订单已开通", head + `<section>
-    <div class="empty-state" style="padding:20px 0"><div class="empty-state-icon" aria-hidden="true" style="background:var(--success-soft);color:var(--success)">✓</div><h2 style="color:var(--success-fg)">已开通</h2></div>
-    <dl class="kv-grid" style="margin:0 0 18px">
-      <div><dt>剩余流量</dt><dd class="big">${(usage.remaining / GIB).toFixed(2)} GB</dd><dd class="sub">共 ${(usage.total / GIB).toFixed(2)} GB</dd></div>
-      <div><dt>到期时间</dt><dd class="big">${e(new Date(account.expires).toISOString().slice(0, 10))}</dd><dd class="sub">剩余 ${usage.remainingDays.toFixed(0)} 天</dd></div>
-    </dl>
-    <p><a class="btn" href="/${e(order.uuid)}">我的流量页</a> <small style="margin-left:8px">请收藏此链接，可查看用量、复制节点与申请轮换节点。</small></p>
-    <p><small>当前节点 1 条，剩余备用节点 ${rcfg.nodeRemaining ?? 0} 条。轮换时同时更换 UUID，旧节点链接彻底作废，请使用新节点。</small></p>
-    ${nodeLinks || "<p>该国家暂无可用节点，请联系商家。</p>"}
-    ${(rcfg.nodeRemaining ?? 0) > 0 ? `<form method="post" action="/${e(order.uuid)}/rotate-node" style="margin-top:14px"><button type="submit">申请轮换节点</button></form>` : "<p><small>备用节点已用完，请联系商家。</small></p>"}
-  </section>`);
+  // 已开通直接显示流量页：订单 + 流量 + 节点一页看完，不再停留在中间页。
+  // 待确认页每 10 秒自动刷新，刷新到已开通时即自动跳到流量页。
+  const uuid = String(order.uuid || "").toLowerCase();
+  if (!UUID_RE.test(uuid)) return simplePage("订单已开通", head + `<section><div class="empty-state"><div class="empty-state-icon" aria-hidden="true">⚠️</div><h2>账号未找到</h2><p><small>请联系商家处理。</small></p></div></section>`);
+  if (url.searchParams.get("detail") === "1")
+    return simplePage("订单详情", `<section class="order-hero"><div class="order-hero-icon" aria-hidden="true">✅</div><h2>订单已开通</h2><p>流量与节点已生效，打开流量页即可复制节点或扫码导入。</p><ol class="order-timeline" aria-label="订单进度"><li class="done">✓ 已提交订单</li><li class="done">✓ 商家已确认</li><li class="done">✓ 已开通</li></ol></section>` + head + `<section><p><a class="btn" href="/${e(uuid)}#overview">打开我的流量页</a> <a class="btn secondary" href="/${e(uuid)}#orders">返回订单记录</a></p></section>`);
+  const res = new Response(null, { status: 302, headers: { Location: "/" + uuid + "#overview", "Cache-Control": "no-store" } });
+  const orderIdUpper = String(order.id).toUpperCase();
+  const ids = [orderIdUpper, ...parseMyOrders(request).filter((x) => x !== orderIdUpper)].slice(0, 20);
+  res.headers.set("Set-Cookie", myOrdersCookie(ids));
+  return res;
 }
 __name(renderOrderPage, "renderOrderPage");
 async function adminSessionToken(cfg) {
@@ -1627,7 +1938,9 @@ async function adminUsersSection(rows, db, cfg, orderRows = []) {
     enriched.push({ ...r, spike, ipChanged, binding });
   }
   const activeCount = enriched.filter((r) => r.status === "active").length;
-  const body = enriched.length ? `<section class="admin-section"><h2>客户列表</h2><p class="admin-section-meta">共 ${enriched.length} 位 · 正常 ${activeCount} 位 · 表格可横向滚动，点「详情」打开新页面看完整信息</p><div class="table-wrap" role="region" tabindex="0" aria-label="客户列表，可横向滚动"><table class="admin-users-table"><thead><tr><th>UUID</th><th>国家</th><th>备注</th><th>订单数</th><th>额度</th><th>已用</th><th>剩余</th><th>到期</th><th>状态</th><th>提醒</th><th>操作</th></tr></thead><tbody>${enriched.map((r) => {
+  const warnUsers = enriched.filter((r) => r.spike || r.ipChanged);
+  const restUsers = enriched.filter((r) => !(r.spike || r.ipChanged));
+  const rowHtml = (r) => {
     const total = Number(r.total_bytes), used = Number(r.used_bytes ?? 0);
     const prefix = String(r.uuid).slice(0, 12);
     const warn = [];
@@ -1636,26 +1949,37 @@ async function adminUsersSection(rows, db, cfg, orderRows = []) {
     const action = r.status === "active"
       ? `<form method="post" action="users" style="display:inline"><input type="hidden" name="prefix" value="${e(prefix)}"><input type="hidden" name="action" value="rotate"><button type="submit">轮换 UUID</button></form> <form method="post" action="users" style="display:inline"><input type="hidden" name="prefix" value="${e(prefix)}"><input type="hidden" name="action" value="disable"><button type="submit" class="secondary">停用</button></form>`
       : `<form method="post" action="users" style="display:inline"><input type="hidden" name="prefix" value="${e(prefix)}"><input type="hidden" name="action" value="enable"><button type="submit">启用</button></form>`;
-    return `<tr><td><code>${e(r.uuid)}</code></td><td>${e(countryLabel(r.country))}</td><td class="wrap">${e(r.note || "")}</td><td>${orderCounts[r.uuid] || 0}</td><td>${Number((total / GIB).toFixed(2))}G</td><td>${Number((used / GIB).toFixed(2))}G</td><td>${Number((Math.max(0, total - used) / GIB).toFixed(2))}G</td><td>${e(new Date(Number(r.expires_ms)).toISOString().slice(0, 10))}</td><td>${e(statusLabel(r.status))}</td><td>${e(warn.join("；"))}</td><td class="actions"><a class="detail-link" href="users/${e(r.uuid)}">详情</a> ${action}</td></tr>`;
-  }).join("")}</tbody></table></div></section>`
-    : `<section class="admin-section"><h2>客户列表</h2><p>暂无用户。</p></section>`;
+    return `<tr><td><code>${e(r.uuid)}</code></td><td>${e(countryLabel(r.country))}</td><td class="wrap">${e(r.note || "")}</td><td>${orderCounts[r.uuid] || 0}</td><td>${Number((total / GIB).toFixed(2))}G</td><td>${Number((used / GIB).toFixed(2))}G</td><td>${Number((Math.max(0, total - used) / GIB).toFixed(2))}G</td><td>${e(new Date(Number(r.expires_ms)).toISOString().slice(0, 10))}</td><td><span class="status-chip status-chip--${e(r.status)}">${e(statusLabel(r.status))}</span></td><td>${e(warn.join("；"))}</td><td class="actions"><a class="detail-link" href="users/${e(r.uuid)}">详情</a> ${action}</td></tr>`;
+  };
+  const table = (list, label) => `<div class="table-wrap" role="region" tabindex="0" aria-label="${label}，可横向滚动"><table class="admin-users-table"><thead><tr><th>UUID</th><th>国家</th><th>备注</th><th>订单数</th><th>额度</th><th>已用</th><th>剩余</th><th>到期</th><th>状态</th><th>提醒</th><th>操作</th></tr></thead><tbody>${list.map(rowHtml).join("")}</tbody></table></div>`;
+  const body = enriched.length ? `<section class="admin-section"><h2>客户管理</h2><p class="admin-section-meta">共 ${enriched.length} 位 · 正常 ${activeCount} 位${warnUsers.length ? ` · 需关注 ${warnUsers.length} 位` : ""} · 点「详情」打开新页面看完整信息</p>`
+    + (warnUsers.length ? `<h3 class="admin-subhead">需关注客户（${warnUsers.length}）</h3>${table(warnUsers, "需关注客户")}` : "")
+    + (restUsers.length ? `<h3 class="admin-subhead">${warnUsers.length ? "其他客户" : "全部客户"}（${restUsers.length}）</h3>${table(restUsers, "客户列表")}` : "")
+    + `</section>`
+    : `<section class="admin-section"><h2>客户管理</h2><p>暂无用户。</p></section>`;
   const remaining = enriched.reduce((sum, r) => sum + Math.max(0, Number(r.total_bytes) - Number(r.used_bytes ?? 0)), 0);
   return { metrics: [["用户总数", enriched.length], ["正常用户", activeCount], ["剩余总流量", (remaining / GIB).toFixed(2) + " GB"]], body };
 }
 __name(adminUsersSection, "adminUsersSection");
 function adminOrdersSection(rows, path) {
   const e = escapeHTML;
-  const pendingCount = rows.filter((r) => r.status === "pending").length;
+  const pending = rows.filter((r) => r.status === "pending");
+  const handled = rows.filter((r) => r.status !== "pending");
   const approvedCount = rows.filter((r) => r.status === "active").length;
-  const body = rows.length ? `<section class="admin-section"><h2>订单列表</h2><p class="admin-section-meta">共 ${rows.length} 单 · 待处理 ${pendingCount} 单 · 已开通 ${approvedCount} 单 · 表格可横向滚动，点「详情」打开新页面看完整信息</p><div class="table-wrap" role="region" tabindex="0" aria-label="订单列表，可横向滚动"><table class="admin-orders-table"><thead><tr><th>订单号</th><th>用户</th><th>套餐</th><th>国家</th><th>金额</th><th>交易单号</th><th>状态</th><th>下单时间</th><th>操作</th></tr></thead><tbody>${rows.map((r) => {
+  const rowHtml = (r) => {
     const action = r.status === "pending"
       ? `<form method="post" action="${e(path)}" style="display:inline"><input type="hidden" name="id" value="${e(r.id)}"><input type="hidden" name="action" value="approve"><button type="submit">通过</button></form> <form method="post" action="${e(path)}" style="display:inline"><input type="hidden" name="id" value="${e(r.id)}"><input type="hidden" name="action" value="reject"><button type="submit" class="secondary">拒绝</button></form>`
       : `<a href="/order/${e(r.id)}">客户订单页</a>`;
-    return `<tr><td><code>${e(r.id)}</code></td><td>${r.uuid ? `<a href="users/${e(r.uuid)}"><code>${e(r.uuid)}</code></a>` : "—"}</td><td>${e(r.plan_label)} · ${r.traffic_gb}G/${r.days}天</td><td>${e(countryLabel(r.country))}</td><td>¥${r.amount_cny}</td><td class="wrap">${e(r.buyer_txn || "")}</td><td>${e(statusLabel(r.status))}</td><td>${e(formatBeijing(r.created_ms))}</td><td class="actions"><a class="detail-link" href="orders/${e(r.id)}">详情</a> ${action}</td></tr>`;
-  }).join("")}</tbody></table></div></section>`
-    : `<section class="admin-section"><h2>订单列表</h2><p>暂无订单。</p></section>`;
+    return `<tr><td><code>${e(r.id)}</code></td><td>${r.uuid ? `<a href="users/${e(r.uuid)}"><code>${e(r.uuid)}</code></a>` : "—"}</td><td>${e(r.plan_label)} · ${r.traffic_gb}G/${r.days}天</td><td>${e(countryLabel(r.country))}</td><td>¥${r.amount_cny}</td><td class="wrap">${e(r.buyer_txn || "")}</td><td><span class="status-chip status-chip--${e(r.status)}">${e(statusLabel(r.status))}</span></td><td>${e(formatBeijing(r.created_ms))}</td><td class="actions"><a class="detail-link" href="orders/${e(r.id)}">详情</a> ${action}</td></tr>`;
+  };
+  const table = (list, label) => `<div class="table-wrap" role="region" tabindex="0" aria-label="${label}，可横向滚动"><table class="admin-orders-table"><thead><tr><th>订单号</th><th>用户</th><th>套餐</th><th>国家</th><th>金额</th><th>交易单号</th><th>状态</th><th>下单时间</th><th>操作</th></tr></thead><tbody>${list.map(rowHtml).join("")}</tbody></table></div>`;
+  const body = rows.length ? `<section class="admin-section"><h2>订单处理</h2><p class="admin-section-meta">待处理 ${pending.length} 单优先处理 · 共 ${rows.length} 单 · 已开通 ${approvedCount} 单 · 点「详情」打开新页面看完整信息</p>`
+    + (pending.length ? `<h3 class="admin-subhead">待处理订单（${pending.length}）</h3>${table(pending, "待处理订单")}` : `<p class="admin-clear">✓ 暂无待处理订单</p>`)
+    + (handled.length ? `<h3 class="admin-subhead">已处理订单（${handled.length}）</h3>${table(handled, "已处理订单")}` : "")
+    + `</section>`
+    : `<section class="admin-section"><h2>订单处理</h2><p>暂无订单。</p></section>`;
   const revenue = rows.filter((r) => r.status === "active" || r.status === "approved").reduce((sum, r) => sum + (Number(r.amount_cny) || 0), 0);
-  return { metrics: [["订单总数", rows.length], ["待处理", pendingCount], ["已开通", approvedCount], ["收入统计", "¥" + revenue.toFixed(2)]], body };
+  return { metrics: [["订单总数", rows.length], ["待处理", pending.length], ["已开通", approvedCount], ["收入统计", "¥" + revenue.toFixed(2)]], body };
 }
 __name(adminOrdersSection, "adminOrdersSection");
 async function renderAdminUserDetail(db, cfg, uuidRaw) {
@@ -1684,6 +2008,12 @@ async function renderAdminUserDetail(db, cfg, uuidRaw) {
     ? `<div class="table-wrap" role="region" tabindex="0" aria-label="该客户订单，可横向滚动"><table class="admin-orders-table"><thead><tr><th>订单号</th><th>套餐</th><th>国家</th><th>金额</th><th>交易单号</th><th>状态</th><th>下单时间</th><th>操作</th></tr></thead><tbody>${orders.map((o) => `<tr><td><code>${e(o.id)}</code></td><td>${e(o.plan_label)} · ${o.traffic_gb}G/${o.days}天</td><td>${e(countryLabel(o.country))}</td><td>¥${o.amount_cny}</td><td class="wrap">${e(o.buyer_txn || "")}</td><td>${e(statusLabel(o.status))}</td><td>${e(formatBeijing(o.created_ms))}</td><td class="actions"><a class="detail-link" href="../orders/${e(o.id)}">详情</a></td></tr>`).join("")}</tbody></table></div>`
     : "<p>暂无关联订单。</p>";
   const body = `<a class="back-link" href="../users">← 返回用户与订单</a>
+  <section class="admin-section"><h2>客户概览</h2><dl class="summary-strip">
+    <div><dt>状态</dt><dd>${e(statusLabel(user.status))}</dd></div>
+    <div><dt>剩余流量</dt><dd>${(Math.max(0, total - used) / GIB).toFixed(2)} GB</dd><dd class="sub">总 ${(total / GIB).toFixed(2)} GB · 已用 ${(used / GIB).toFixed(2)} GB</dd></div>
+    <div><dt>到期时间</dt><dd>${e(formatBeijing(user.expires_ms))}</dd></div>
+    <div><dt>国家</dt><dd>${e(countryLabel(user.country))}</dd></div>
+  </dl><div class="detail-actions"><a class="btn" href="/${e(uuid)}">打开客户节点页</a></div></section>
   <section class="admin-section"><h2>客户完整信息</h2><dl class="kv-grid">
     <div><dt>UUID</dt><dd><code>${e(uuid)}</code></dd></div>
     <div><dt>状态</dt><dd>${e(statusLabel(user.status))}</dd></div>
@@ -1725,7 +2055,14 @@ async function renderAdminOrderDetail(db, cfg, orderId) {
     ? `<form method="post" action="${e(orderPath)}" style="display:inline"><input type="hidden" name="id" value="${e(order.id)}"><input type="hidden" name="action" value="approve"><button type="submit">通过并开通</button></form>
        <form method="post" action="${e(orderPath)}" style="display:inline"><input type="hidden" name="id" value="${e(order.id)}"><input type="hidden" name="action" value="reject"><button type="submit" class="secondary">拒绝</button></form>`
     : "";
+  const decision = order.status === "pending" ? `<section class="admin-section decision-panel"><h2>待处理：核对收款后决定</h2><dl class="decision-grid">
+    <div><dt>应付金额</dt><dd>¥${order.amount_cny}</dd></div>
+    <div><dt>交易单号</dt><dd>${e(order.buyer_txn || "—")}</dd></div>
+    <div><dt>套餐</dt><dd>${e(order.plan_label)} · ${order.traffic_gb}G / ${order.days}天</dd></div>
+    <div><dt>国家</dt><dd>${e(countryLabel(order.country))}</dd></div>
+  </dl><div class="decision-actions">${decide}</div></section>` : "";
   const body = `<a class="back-link" href="../orders">← 返回用户与订单</a>
+  ${decision}
   <section class="admin-section"><h2>订单完整信息</h2><dl class="kv-grid">
     <div><dt>订单号</dt><dd><code>${e(order.id)}</code></dd></div>
     <div><dt>状态</dt><dd>${e(statusLabel(order.status))}</dd></div>
@@ -1739,8 +2076,7 @@ async function renderAdminOrderDetail(db, cfg, orderId) {
     <div><dt>用户 UUID</dt><dd>${order.uuid ? `<code>${e(order.uuid)}</code>` : "—"}</dd></div>
   </dl>
   <div class="detail-actions"><a class="btn" href="/order/${e(order.id)}">打开客户订单页</a>
-    ${order.uuid ? `<a class="btn secondary" href="../users/${e(order.uuid)}">客户详情</a><a class="btn secondary" href="/${e(order.uuid)}">客户节点页</a>` : ""}
-    ${decide}</div></section>
+    ${order.uuid ? `<a class="btn secondary" href="../users/${e(order.uuid)}">客户详情</a><a class="btn secondary" href="/${e(order.uuid)}">客户节点页</a>` : ""}</div></section>
   <section class="admin-section danger-zone"><h2>删除订单</h2><p><small>只删订单记录，不删除已开通的客户账号。</small></p>
     <form method="post" action="${e(orderPath)}"><input type="hidden" name="id" value="${e(order.id)}"><input type="hidden" name="action" value="delete"><button type="submit" class="danger">确认删除该订单</button></form></section>`;
   return adminPage("订单详情", "users", body, cfg);
@@ -1749,7 +2085,7 @@ __name(renderAdminOrderDetail, "renderAdminOrderDetail");
 async function renderAdminUsersOrders(userRows, orderRows, db, cfg, orderPath) {
   const users = await adminUsersSection(userRows, db, cfg, orderRows);
   const orders = adminOrdersSection(orderRows, orderPath);
-  return adminPage("\u7528\u6237\u4E0E\u8BA2\u5355", "users", adminMetrics([...users.metrics, ...orders.metrics]) + users.body + orders.body, cfg);
+  return adminPage("\u7528\u6237\u4E0E\u8BA2\u5355", "users", adminMetrics([...orders.metrics, ...users.metrics]) + orders.body + users.body, cfg);
 }
 __name(renderAdminUsersOrders, "renderAdminUsersOrders");
 async function renderAdminUsers(rows, db, cfg) {
@@ -2653,7 +2989,7 @@ function nodeQrCard(name, uri) {
   return `<div class="node-qr"><div class="node-qr-head"><span class="node-qr-mark" aria-hidden="true">🌐</span><span><strong>全球优选节点</strong><small>${e(name)}</small></span></div><div class="node-qr-img" role="img" aria-label="${e(name)} 节点二维码">${svg}</div><p class="node-qr-hint">📷 打开客户端扫码导入<br><small>扫码失败时，复制节点链接手动导入</small></p></div>`;
 }
 __name(nodeQrCard, "nodeQrCard");
-function renderPage(cfg, usage, origin, displayNodes, statusOverride = null, account = null, health = null) {
+function renderPage(cfg, usage, origin, displayNodes, statusOverride = null, account = null, health = null, orders = []) {
   const nonce = crypto.randomUUID().replaceAll("-", "");
   const e = escapeHTML;
   const status = statusOverride || (usage.expired ? "\u5DF2\u5230\u671F" : usage.exhausted ? "\u6D41\u91CF\u5DF2\u7528\u5C3D" : "\u53EF\u7528");
@@ -2666,23 +3002,136 @@ function renderPage(cfg, usage, origin, displayNodes, statusOverride = null, acc
     health: healthLine(health?.get(nodeHealthKey(n)))
   }));
   const copyField = /* @__PURE__ */ __name((id, label, value, hideLabel = false) => '<div class="copy-item"><label' + (hideLabel ? ' class="sr-only"' : '') + ' for="' + e(id) + '">' + e(label) + '</label><div class="copy-row"><input id="' + e(id) + '" readonly spellcheck="false" value="' + e(value) + '"><button type="button" data-copy="' + e(id) + '" aria-label="\u590D\u5236' + e(label) + '">\u590D\u5236</button></div></div>', "copyField");
-  const nodesHtml = locked ? '<div class="locked-card"><p class="locked-icon" aria-hidden="true">🔒</p><h3>节点订阅信息已锁定</h3><p class="helper">付款开通 / 续费后显示节点订阅信息。当前状态：' + e(status) + '，开通后刷新本页即可查看节点列表与复制链接。</p><p><a class="locked-btn" href="#buy-heading">去购买 / 续费</a> <a class="locked-btn locked-btn--ghost" href="/buy">打开购买页</a></p></div>' : nodeFields.length ? nodeFields.map(
-    (f, i) => '<article class="node-card"><h3>' + e(f.name) + "</h3>" + nodeQrCard(f.name, f.uri) + copyField("nuri-" + i, f.name, f.uri, true) + f.health + "</article>"
+  const backupLeft = cfg.nodeRemaining ?? 0;
+  const rotateHtml = !locked && account?.source === "user" && cfg.nodeTotal ? '<div class="node-rotate' + (backupLeft > 0 ? ' node-rotate--has-backup' : ' node-rotate--no-backup') + '"><div class="rotate-head"><strong>节点不顺畅？申请轮换</strong><span class="rotate-backup' + (backupLeft > 0 ? ' rotate-backup--hot' : ' rotate-backup--empty') + '" role="status">' + (backupLeft > 0 ? '备用 ' + backupLeft + ' 条 · 可轮换' : '备用 0 条 · 已用完') + '</span></div><p class="helper">轮换同时更换 UUID，旧节点链接立即作废；跳转后请收藏新页面。</p>' + ((cfg.nodeRemaining ?? 0) > 0 ? '<form class="rotate-form" method="post" action="' + e(origin + "/" + cfg.uuid + "/rotate-node") + '"><button type="submit">申请轮换节点</button></form>' : '<p class="helper">备用节点已用完，请联系商家。</p>') + '</div>' : "";
+  const nodesHtml = locked ? '<div class="locked-card"><p class="locked-icon" aria-hidden="true">🔒</p><h3>节点订阅信息已锁定</h3><p class="helper">付款开通 / 续费后显示节点订阅信息。当前状态：' + e(status) + '，开通后刷新本页即可查看节点列表与复制链接。</p><p><a class="locked-btn" href="#buy">去购买 / 续费</a> <a class="locked-btn locked-btn--ghost" href="/buy">打开购买页</a></p></div>' : nodeFields.length ? nodeFields.map(
+    (f, i) => { const qr = nodeQrCard(f.name, f.uri); const copy = copyField("nuri-" + i, i === 0 ? "节点链接" : f.name, f.uri, i !== 0); if (i === 0 && rotateHtml) return '<article class="node-card node-card--wide"><div class="node-card-head"><h3>' + e(f.name) + '</h3><span class="status-pill">在线</span></div><div class="' + (qr ? "node-main" : "node-main node-main--noqr") + '">' + qr + '<div class="node-side"><div class="node-import"><h4>导入节点</h4><p class="helper">扫左侧二维码，或复制链接在客户端手动导入。</p>' + copy + f.health + '</div>' + rotateHtml + "</div></div></article>"; return '<article class="node-card"><div class="node-card-head"><h3>' + e(f.name) + '</h3><span class="status-pill">在线</span></div>' + qr + copy + f.health + "</article>"; }
   ).join("") : '<p class="helper">\u8BE5\u56FD\u5BB6\u6682\u65E0\u53EF\u7528\u8282\u70B9\uFF0C\u8BF7\u8054\u7CFB\u5546\u5BB6\u3002</p>';
   const buyCountries = nodeCountries(cfg.nodes);
   const buyCountryCode = String(account?.country || "").trim().toUpperCase();
-  const buySelectedCountry = buyCountries.some((c) => c.code === buyCountryCode) ? buyCountryCode : (buyCountries[0]?.code || "");
+  const buySelectedCountry = buyCountries.some((c) => c.code === buyCountryCode) ? buyCountryCode : "";
   const buyPlanTags = ["⚡体验卡","🎬流媒体","🤖AI解锁","⭐推荐 🎬流媒体+🤖AI","⚡高速大流量","📅长效优惠","👑全年高速"];
-  const buyPlanOptions = (cfg.plans || []).map((pl, i) => `<label class="plan-card${i === 3 ? " plan-card--hot" : ""}">${i === 3 ? '<span class="plan-badge">⭐ 最受欢迎</span>' : ""}<input type="radio" name="plan" value="${i}"${i === 0 ? " checked" : ""}><span> ${e(pl.label)} · ${pl.traffic_gb}G / ${pl.days}天 · ¥${pl.price_cny}<br><small class="plan-tag">${buyPlanTags[i] || "⚡高速线路"}</small></span></label>`).join("");
-  const buyCountryOptions = buyCountries.map((c) => `<option value="${c.code}"${c.code === buySelectedCountry ? " selected" : ""}>${e(c.label)}</option>`).join("");
+  const buyPlanOptions = (cfg.plans || []).map((pl, i) => `<label class="plan-card${i === 3 ? " plan-card--hot" : ""}">${i === 3 ? '<span class="plan-badge">⭐ 最受欢迎</span>' : ""}<input type="radio" name="plan" value="${i}"${i === 0 ? " checked" : ""} aria-label="${e(pl.label)} ${pl.traffic_gb}G ${pl.days}天 ¥${pl.price_cny}"><span class="plan-name">${e(pl.label)}</span><span class="plan-traffic">${pl.traffic_gb}<small> GB</small></span><span class="plan-meta">有效期 ${pl.days} 天 · 约 ¥${pl.traffic_gb ? (pl.price_cny / pl.traffic_gb).toFixed(2) : pl.price_cny}/GB</span><span><small class="plan-tag">${buyPlanTags[i] || "⚡高速线路"}</small></span><span class="plan-price">¥${pl.price_cny}<small> / ${pl.days}天</small></span></label>`).join("");
+  const buyCountryOptions = `<option value="" disabled${buySelectedCountry ? "" : " selected"}>请选择国家</option>` + buyCountries.map((c) => `<option value="${c.code}"${c.code === buySelectedCountry ? " selected" : ""}>${e(c.label)}（${c.code}）</option>`).join("");
   const buyQr = `<div class="qr-grid" aria-label="选择支付方式"><article class="qr-card"><h3>支付宝</h3><img src="/payment-qr/alipay.jpg" alt="支付宝收款码"></article><article class="qr-card"><h3>微信支付</h3><img src="/payment-qr/wechat.jpg" alt="微信支付收款码"></article></div>` + (cfg.payQrUrl ? `<div class="qr qr-extra"><h3>备用收款码</h3><img src="${e(cfg.payQrUrl)}" alt="备用收款码"></div>` : "");
   const buyTurnstile = cfg.turnstileSiteKey ? `<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer><\/script><div class="cf-turnstile" data-sitekey="${e(cfg.turnstileSiteKey)}"></div>` : "";
-  const buySection = buyCountries.length && (cfg.plans || []).length ? `<section aria-labelledby="buy-heading"><div class="section-heading"><div><p class="eyebrow">购买流量</p><h2 id="buy-heading">续费 / 购买流量</h2></div><p class="section-lead">选套餐与国家，扫码付款后提交订单，商家确认后开通。</p></div><div class="trust-grid" aria-label="服务保障"><div class="trust-item"><span class="trust-icon" aria-hidden="true">🚀</span><span><strong>即时开通</strong><small>付款提交单号，商家确认后快速开通</small></span></div><div class="trust-item"><span class="trust-icon" aria-hidden="true">🎬</span><span><strong>流媒体解锁</strong><small>Netflix / YouTube 等流媒体流畅观看</small></span></div><div class="trust-item"><span class="trust-icon" aria-hidden="true">🤖</span><span><strong>AI 解锁</strong><small>ChatGPT 等 AI 服务稳定访问</small></span></div><div class="trust-item"><span class="trust-icon" aria-hidden="true">🛡️</span><span><strong>售后保障</strong><small>节点异常可联系商家处理，国家不加价</small></span></div></div><form method="post" action="/buy/order"><p>选择套餐：</p><div class="plan-grid">${buyPlanOptions}</div><label class="buy-label">国家<select name="country">${buyCountryOptions}</select></label><p><small>请按所选套餐金额扫码付款。流量与有效期自商家确认开通时起算；国家不加价。</small></p>${buyQr}<label class="buy-label">交易单号（必填，填微信/支付宝付款后的单号方便核对）<input name="buyer_txn" maxlength="128" autocomplete="off" required></label>${buyTurnstile}<button class="buy-submit" type="submit">我已付款，提交订单</button></form></section>` : "";
+  const buySection = buyCountries.length && (cfg.plans || []).length ? `<section id="buy" aria-labelledby="buy-heading"><div class="section-heading"><div><p class="eyebrow">💳 购买流量</p><h2 id="buy-heading">续费 / 购买流量</h2></div><p class="section-lead">先选国家，再选套餐，扫码付款后提交订单，商家确认后开通。国家不加价。</p></div><form class="checkout-form" method="post" action="/buy/order"><div class="step-block step-block--country country-banner"><h3 class="step-title"><span class="step-no">1</span>选择国家</h3><div class="country-field"><div class="country-label"><label for="renew-country">节点国家</label><span>先选国家 · 节点按此生成 · 国家不加价</span></div><select class="country-select" id="renew-country" name="country" required>${buyCountryOptions}</select></div></div><div class="checkout-layout"><div class="checkout-main"><div class="step-block"><h3 class="step-title"><span class="step-no">2</span>选择套餐</h3><div class="plan-grid">${buyPlanOptions}</div></div></div><aside class="checkout-side" aria-label="付款与提交">${orderSummaryHtml(cfg.plans || [], 0, Boolean(buySelectedCountry))}<h3 class="step-title"><span class="step-no">3</span>扫码付款</h3><p class="helper">请按所选套餐金额扫码付款，支付宝或微信任选其一。流量与有效期自商家确认开通时起算。</p>${buyQr}<h3 class="step-title"><span class="step-no">4</span>填写交易单号</h3><label class="buy-label">交易单号（必填）<input name="buyer_txn" maxlength="128" autocomplete="off" required placeholder="填写微信/支付宝付款后的单号"></label>${buyTurnstile}<button class="buy-submit" type="submit">我已付款，提交订单</button><ul class="assurance"><li>✓ 提交后进入待确认页，开通自动显示节点</li><li>✓ 订单记录保存在本浏览器 90 天</li></ul></aside></div></form><div class="trust-grid trust-grid--after" aria-label="服务保障"><div class="trust-item"><span class="trust-icon" aria-hidden="true">🚀</span><span><strong>即时开通</strong><small>付款提交单号，商家确认后快速开通</small></span></div><div class="trust-item"><span class="trust-icon" aria-hidden="true">🎬</span><span><strong>流媒体解锁</strong><small>Netflix / YouTube 等流媒体流畅观看</small></span></div><div class="trust-item"><span class="trust-icon" aria-hidden="true">🤖</span><span><strong>AI 解锁</strong><small>ChatGPT 等 AI 服务稳定访问</small></span></div><div class="trust-item"><span class="trust-icon" aria-hidden="true">🛡️</span><span><strong>售后保障</strong><small>节点异常可联系商家处理，国家不加价</small></span></div></div></section>` : `<section id="buy" aria-labelledby="buy-heading"><div class="section-heading"><div><p class="eyebrow">💳 购买流量</p><h2 id="buy-heading">续费 / 购买流量</h2></div></div><p class="helper">暂无可选套餐或国家，请稍后再试或联系商家。</p></section>`;
   const capBadges = '<div class="cap-row" aria-label="节点能力"><span class="cap">🎬流媒体解锁</span><span class="cap">🤖AI解锁</span><span class="cap">⚡高速线路</span><span class="cap">🌍全球节点</span><span class="cap">📶延迟优化</span></div>';
+  const orderDetailHref = (orders || []).length ? "/order/" + e(orders[0].id) + "?detail=1" : "#buy";
+  const sortedOrders = [...(orders || [])].sort((a, b) => ((a.status === "pending" ? 0 : 1) - (b.status === "pending" ? 0 : 1)) || ((b.created_ms || 0) - (a.created_ms || 0)));
+  const pendingOrders = sortedOrders.filter((o) => o.status === "pending").length;
+  const ordersHtml = '<section id="orders" aria-labelledby="orders-heading"><div class="section-heading"><div><p class="eyebrow">🧾 我的订单</p><h2 id="orders-heading">订单记录</h2></div><div class="orders-head-side"><span class="helper">共 ' + sortedOrders.length + ' 单' + (pendingOrders ? ' · 待确认 ' + pendingOrders + ' 单' : '') + '</span><a class="order-detail-link" href="' + orderDetailHref + '">订单详情 →</a></div></div>'
+    + (sortedOrders.length ? '<div class="order-list">' + sortedOrders.map((o) => {
+        const status = orderStatusText(o.status);
+        const statusClass = o.status === "pending" ? "order-status order-status--pending" : "order-status";
+        let action = "";
+        if (o.status === "pending") action = '<a class="order-action" href="/order/' + e(o.id) + '">等待开通 / 查看订单</a>';
+        else if ((o.status === "active" || o.status === "approved") && o.uuid && UUID_RE.test(String(o.uuid).toLowerCase()) && String(o.uuid).toLowerCase() !== String(cfg.uuid).toLowerCase())
+          action = '<a class="order-action order-action--ghost" href="/' + e(String(o.uuid).toLowerCase()) + '#overview">打开该订单流量页</a>';
+        else if (o.status === "active" || o.status === "approved") action = '<span class="helper">当前账号订单</span>';
+        return '<article class="order-card"><div class="order-head"><h3>' + e(o.plan_label) + ' · ' + Number(o.traffic_gb) + 'G / ' + Number(o.days) + '天</h3><span class="' + statusClass + '">' + e(status) + '</span><strong class="order-amount">¥' + Number(o.amount_cny) + '</strong></div>'
+      + '<dl class="order-meta-grid"><div><dt>国家</dt><dd>' + e(countryLabel(o.country)) + '</dd></div>'
+      + '<div><dt>下单</dt><dd>' + e(formatBeijing(o.created_ms)) + '</dd></div>'
+      + (o.activated_ms ? '<div><dt>开通</dt><dd>' + e(formatBeijing(o.activated_ms)) + '</dd></div>' : '')
+      + (o.buyer_txn ? '<div><dt>交易单号</dt><dd>' + e(o.buyer_txn) + '</dd></div>' : '')
+      + '</dl><div class="order-foot"><span class="order-id">订单号 ' + e(String(o.id).slice(0, 10)) + '…' + e(String(o.id).slice(-6)) + '</span>' + action + '</div></article>';
+      }).join("") + '</div>'
+      : '<p class="helper">暂无订单记录。购买开通后，订单会显示在这里。</p><p><a class="locked-btn" href="#buy">去购买流量</a></p>')
+    + '<p class="helper" style="margin-top:12px">订单记录保存在本浏览器 90 天；换设备请收藏本页链接。</p></section>';
+
+  // v48 板块拆分：概览 = 主指标 + 决策栏；页头只做身份识别；公告无内容不占位。
+  const remainingPct = cfg.total ? Math.max(0, Math.min(100, usage.remaining / cfg.total * 100)) : 0;
+  const lowTraffic = !locked && cfg.total > 0 && usage.remaining / cfg.total <= 0.2;
+  const lowTime = !locked && usage.remainingDays <= 3;
+  const nextAction = locked
+    ? { href: "#buy", label: "立即续费开通", note: "当前状态：" + status + "，续费开通后节点恢复显示。", altHref: "#orders", altLabel: "我的订单" }
+    : (lowTraffic || lowTime)
+      ? { href: "#buy", label: "续费避免中断", note: lowTraffic ? "剩余流量已不足 20%，建议提前续费。" : "剩余时间不足 3 天，建议提前续费。", altHref: "#nodes", altLabel: "查看我的节点" }
+      : { href: "#nodes", label: "查看 / 复制我的节点", note: "账号可用，节点在下方板块扫码或复制导入。", altHref: "#buy", altLabel: "续费 / 购买流量" };
+  const progressColor = cfg.total && usage.remaining / cfg.total <= 0.05 ? "#DC2626" : cfg.total && usage.remaining / cfg.total <= 0.2 ? "#D97706" : "#2563EB";
+  const matchedPlan = (cfg.plans || []).find((pl) => Math.abs(Number(pl.traffic_gb) * GIB - cfg.total) < GIB / 2);
+  const totalDays = matchedPlan ? Number(matchedPlan.days) : Math.max(usage.remainingDays, 1);
+  const timePct = Math.max(0, Math.min(100, totalDays ? usage.remainingDays / totalDays * 100 : 0));
+  const trafficLevel = remainingPct <= 5 ? " orb--danger" : remainingPct <= 20 ? " orb--warning" : "";
+  const timeLevel = usage.remainingDays <= 1 ? " orb--danger" : usage.remainingDays <= 3 ? " orb--warning" : "";
+  const overviewHtml = '<section id="overview" class="summary-card" aria-labelledby="usage-title"><div class="section-heading"><div><p class="eyebrow">📊 账号概览</p><h2 id="usage-title">流量与有效期</h2></div><span class="' + statusClass + '">' + e(status) + '</span></div>'
+    + '<div class="overview-layout"><div class="overview-main overview-orbs" role="group" aria-label="剩余流量与剩余有效期">'
+    + '<figure class="orb-wrap"><div class="orb orb--traffic' + trafficLevel + '" style="--fill:' + remainingPct.toFixed(1) + '%" role="img" aria-label="剩余流量 ' + (usage.remaining / GIB).toFixed(2) + ' GB，剩余 ' + remainingPct.toFixed(0) + '%"><span class="orb-liquid" aria-hidden="true"></span><span class="orb-shine" aria-hidden="true"></span><span class="orb-text"><small>剩余流量</small><strong>' + (usage.remaining / GIB).toFixed(2) + '<em> GB</em></strong><small>剩余 ' + remainingPct.toFixed(0) + '%</small></span></div><figcaption>已用 ' + (usage.used / GIB).toFixed(2) + ' / 总 ' + (cfg.total / GIB).toFixed(2) + ' GB</figcaption></figure>'
+    + '<figure class="orb-wrap"><div class="orb orb--time' + timeLevel + '" style="--fill:' + timePct.toFixed(1) + '%" role="img" aria-label="剩余有效期 ' + usage.remainingDays.toFixed(1) + ' 天，到期 ' + e(new Date(cfg.expires).toISOString().slice(0, 10)) + '"><span class="orb-liquid" aria-hidden="true"></span><span class="orb-shine" aria-hidden="true"></span><span class="orb-text"><small>剩余有效期</small><strong>' + usage.remainingDays.toFixed(1) + '<em> 天</em></strong><small>' + e(new Date(cfg.expires).toISOString().slice(0, 10)) + ' 到期</small></span></div><figcaption>有效期自开通时起算</figcaption></figure>'
+    + '<label class="sr-only" for="usage-progress">流量使用进度</label><progress id="usage-progress" class="usage-progress sr-only" style="accent-color:' + progressColor + '" max="' + Math.max(cfg.total, 1) + '" value="' + Math.min(usage.used, cfg.total) + '" aria-label="流量使用情况"></progress>'
+    + '<p class="helper orb-note">额度按实际转发的有效载荷统计，整个账号共用。</p></div>'
+    + '<aside class="overview-side" aria-label="到期与下一步"><dl class="overview-facts">'
+    + '<div><dt>到期时间</dt><dd>' + e(new Date(cfg.expires).toISOString().slice(0, 10)) + '</dd><dd class="sub">剩余 ' + usage.remainingDays.toFixed(1) + ' 天</dd></div>'
+    + '<div><dt>节点国家</dt><dd>' + e(normalizeCountryLabel(cfg.country)) + '</dd></div></dl>'
+    + '<p class="next-note">' + e(nextAction.note) + '</p><a class="next-cta" href="' + nextAction.href + '">' + e(nextAction.label) + '</a>'
+    + '<a class="next-link" href="' + nextAction.altHref + '">' + e(nextAction.altLabel) + '</a></aside></div></section>';
+  const headerHtml = '<header class="topbar"><a class="brand" href="#overview">全球优选节点</a><nav aria-label="用户导航"><a href="#overview">概览</a><a href="#nodes">我的节点</a><a href="#buy">续费 / 购买</a><a href="#orders">我的订单</a></nav></header>'
+    + '<header class="panel-header page-header"><div class="page-brand"><span class="brand-logo" aria-hidden="true">🌐</span><div><p class="eyebrow">全球优选节点 · 服务面板</p><h1>' + e(normalizeCountryLabel(cfg.country)) + '</h1></div><span class="' + statusClass + '">' + e(status) + '</span></div><div class="header-side">' + capBadges + '</div></header>'
+    + (cfg.announcement ? '<aside class="announcement" aria-label="服务公告"><strong>公告</strong><p>' + e(cfg.announcement) + '</p></aside>' : '');
+  const nodesSummary = locked ? e(status) : nodeFields.length + ' 条节点' + (account?.source === "user" && cfg.nodeTotal ? ' · <span class="backup-highlight' + (backupLeft > 0 ? '' : ' backup-highlight--empty') + '">' + (backupLeft > 0 ? '备用 ' + backupLeft + ' 条可用' : '备用 0 条') + '</span>' : '');
+  const nodesHeadingHtml = '<section id="nodes" aria-labelledby="nodes-heading"><div class="section-heading"><div><p class="eyebrow">📡 节点列表</p><h2 id="nodes-heading">直接节点</h2></div><div class="nodes-head-side"><span class="nodes-summary">' + nodesSummary + '</span><p class="section-lead">按账号国家生成，请像密码一样保管。</p></div></div><div class="node-grid">';
+  const v48Css = "/* v48 板块拆分重排：概览主指标+决策栏/节点先导入后轮换/购买摘要/订单分区（配色沿用 v46） */"
+    + ".overview-layout{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(260px,.9fr);gap:20px;align-items:stretch}"
+    + ".overview-main{min-width:0;padding:18px;border:1px solid #dbeafe;border-radius:14px;background:linear-gradient(145deg,#eff6ff,#f5f3ff)}"
+    + ".overview-label{display:block;color:#526273;font-size:.82rem;font-weight:700}"
+    + ".overview-remaining{display:block;margin:4px 0 6px;font-size:clamp(2rem,5vw,2.8rem);line-height:1.1;letter-spacing:-.03em}"
+    + ".overview-remaining small{font-size:1rem;color:#526273}"
+    + ".overview-sub{display:flex;flex-wrap:wrap;gap:6px 18px;margin:0 0 8px;color:#526273;font-size:.88rem;font-weight:600}"
+    + ".overview-side{display:flex;flex-direction:column;gap:12px;min-width:0;padding:18px;border:1px solid #e1e8f0;border-radius:14px;background:#f8fafc}"
+    + ".overview-facts{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:0}"
+    + ".overview-facts dt{color:#64748b;font-size:.78rem;font-weight:700;margin-bottom:3px}"
+    + ".overview-facts dd{margin:0;font-weight:750;overflow-wrap:anywhere}"
+    + ".overview-facts dd.sub{color:#64748b;font-size:.82rem;font-weight:500}"
+    + ".next-note{margin:0;color:#526273;font-size:.9rem;line-height:1.55}"
+    + ".next-cta{display:inline-flex;align-items:center;justify-content:center;min-height:46px;margin-top:auto;padding:11px 18px;border-radius:12px;background:linear-gradient(135deg,#2563EB,#7C3AED);color:#fff;text-decoration:none;font-weight:750}"
+    + ".next-link{text-align:center;color:#2563eb;font-weight:650;text-decoration:none;font-size:.92rem}"
+    + ".nodes-head-side{display:flex;flex-direction:column;align-items:flex-end;gap:6px}"
+    + ".nodes-summary{padding:4px 12px;border-radius:999px;background:#eff6ff;color:#2563eb;font-size:.82rem;font-weight:750;white-space:nowrap}"
+    + ".node-import h4{margin:0 0 6px;font-size:1rem}"
+    + ".node-import .copy-item{margin-top:12px}"
+    + ".node-rotate{margin-top:16px;padding:16px;border:1px solid #e1e8f0;border-radius:14px;background:#f8fafc}"
+    + ".node-side .node-rotate{margin-top:0}"
+    + ".rotate-head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:6px}"
+    + ".rotate-backup{padding:3px 10px;border-radius:999px;background:#fff;border:1px solid #dbe3ed;color:#526273;font-size:.8rem;font-weight:700}"
+    + ".rotate-form{margin-top:12px}"
+    + ".order-summary{margin:0 0 18px;padding:16px;border:1px solid #cbd5e1;border-radius:14px;background:#fff}"
+    + ".order-summary h3{margin:0 0 10px;font-size:.95rem}"
+    + ".sum-plan{display:none}.sum-plan--default{display:block}"
+    + ".sum-row{display:flex;justify-content:space-between;align-items:baseline;gap:14px;padding:7px 0;border-bottom:1px dashed #e1e8f0;font-size:.9rem}"
+    + ".sum-row span{color:#64748b;flex:none}.sum-row strong{text-align:right;overflow-wrap:anywhere}"
+    + ".sum-total strong{font-size:1.35rem;color:#2563eb}"
+    + ".sum-country-ok{display:none}"
+    + ".order-summary--country-ok .sum-country-none{display:none}.order-summary--country-ok .sum-country-ok{display:flex}"
+    + ".checkout-form:has(select.country-select:valid) .sum-country-none{display:none}.checkout-form:has(select.country-select:valid) .sum-country-ok{display:flex}"
+    + ".sum-note{margin:10px 0 0;color:#64748b;font-size:.82rem;line-height:1.55}"
+    + ".trust-grid--after{margin:20px 0 0}"
+    + ".orders-head-side{display:flex;align-items:center;gap:12px;flex-wrap:wrap;justify-content:flex-end}"
+    + ".order-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px}"
+    + ".order-head h3{margin:0;font-size:1rem}"
+    + ".order-amount{margin-left:auto;font-size:1.15rem;color:#2563eb}"
+    + ".order-meta-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px 18px;margin:0}"
+    + ".order-meta-grid dt{color:#64748b;font-size:.76rem;font-weight:700;margin-bottom:2px}"
+    + ".order-meta-grid dd{margin:0;font-weight:650;overflow-wrap:anywhere}"
+    + ".order-foot{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-top:14px;padding-top:12px;border-top:1px solid #e1e8f0}"
+    + ".order-id{color:#64748b;font-size:.82rem;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere}"
+    + ".order-action{display:inline-flex;align-items:center;min-height:38px;padding:7px 16px;border-radius:999px;background:linear-gradient(135deg,#2563EB,#7C3AED);color:#fff;text-decoration:none;font-weight:700;font-size:.9rem}"
+    + ".order-action--ghost{background:#eff6ff;color:#2563eb;border:1px solid #bfdbfe}"
+    + orderSummaryCss(cfg.plans || [])
+    + "@media(max-width:900px){.overview-layout{grid-template-columns:1fr}.nodes-head-side{align-items:flex-start}}"
+    + "@media(prefers-color-scheme:dark){.overview-main{background:#1e1b4b;border-color:#4338ca}.overview-side,.node-rotate{background:#111a2e;border-color:#334155}.order-summary{background:#111a2e;border-color:#475569}.sum-row{border-color:#334155}.rotate-backup{background:#1a2440;border-color:#334155;color:#cbd5e1}.nodes-summary{background:#1e1b4b;color:#a5b4fc}.order-foot{border-color:#334155}}";
   const html = [
     '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>\u5168\u7403\u4F18\u9009\u8282\u70B9 \u00B7 \u76F4\u63A5\u8282\u70B9</title>',
     '<style nonce="' + nonce + '">',
     "*{box-sizing:border-box}",
+    "html{scroll-behavior:smooth}",
+    "section[id]{scroll-margin-top:84px}",
+    ".order-list{display:grid;gap:12px}",
+    ".order-card{padding:14px;border:1px solid #e1e8f0;border-radius:14px;background:#fbfdff}",
+    ".order-card h3{margin:0 0 8px}",
+    ".order-meta{display:flex;flex-wrap:wrap;gap:6px 18px;margin:0;color:#526273;font-size:.9rem}",
+    ".order-meta strong{color:#172437}",
+    ".order-status{font-weight:750;color:#166534}",
+    ".order-status--pending{color:#9a3412}",
     ".sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}",
     ":root{color-scheme:light}",
     'body{min-height:100vh;font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;background:radial-gradient(circle at top left,#e0f2fe 0,transparent 34%),#f4f7fb;color:#172437}',
@@ -2764,41 +3213,99 @@ function renderPage(cfg, usage, origin, displayNodes, statusOverride = null, acc
     ".node-rotate{margin-top:18px;padding-top:18px;border-top:1px solid #e1e8f0}",
     ".node-rotate .section-heading{margin-bottom:10px}",
     ".node-rotate .helper{margin:0 0 12px}",
+    ".node-card--wide{grid-column:1/-1}",
+    ".node-main{display:grid;grid-template-columns:minmax(260px,340px) minmax(0,1fr);gap:18px;align-items:start}",
+    ".node-main--noqr{grid-template-columns:minmax(0,1fr)}",
+    ".node-main .node-qr{margin:0;width:100%}",
+    ".node-side{min-width:0}",
+    ".node-side .node-rotate{margin-top:0;padding-top:0;border-top:0}",
+    ".node-side .node-rotate .section-heading{flex-direction:column;gap:6px}",
+    ".node-side .section-lead{max-width:none}",
+    ".node-side .copy-item{margin-top:16px}",
     ":focus-visible{outline:3px solid #60a5fa;outline-offset:3px}",
     ".topbar{position:sticky;top:12px;z-index:50;background:rgb(255 255 255 / .85);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}",
-    "@media(prefers-color-scheme:dark){:root{color-scheme:dark}body{background:radial-gradient(circle at top left,#1e1b4b 0,transparent 34%),#0b1220;color:#f1f5f9}section,.topbar,.stat-card,.node-card,.subscription-card,.plan-card,.trust-item{background:#111a2e;border-color:#1e293b;color:#f1f5f9}.topbar{background:rgb(17 26 46 / .85)}.topbar nav a{background:#1a2440;border-color:#334155;color:#cbd5e1}.topbar nav a:hover{background:#24305a}.eyebrow,.section-lead,.helper,.health-line,.stat-card span,.trust-item small,small{color:#94a3b8}.stat-card strong{color:#f1f5f9}.stat-card--primary{background:linear-gradient(145deg,#1e1b4b,#111a2e);border-color:#4338ca}.summary-card{background:linear-gradient(145deg,#111a2e,#0f172a)}.announcement{background:linear-gradient(135deg,#1e1b4b,#052e22);border-color:#334155}.cap{background:#1e1b4b;border-color:#4338ca;color:#a5b4fc}.status-pill{background:#064e3b;color:#d1fae5}.status-pill--warning{background:#78350f;color:#fef3c7}.plan-card--hot{background:linear-gradient(160deg,#1e1b4b,#111a2e)}.plan-card:hover{background:#1a2440}.plan-card:has(input:checked){background:linear-gradient(160deg,#1e1b4b,#1a2440)}.plan-tag{background:#064e3b;color:#d1fae5}.qr-card{background:#1a2440;border-color:#334155}.qr{border-color:#334155;color:#94a3b8}.buy-label input,.buy-label select,.copy-row input{background:#0b1220;border-color:#334155;color:#f1f5f9}.locked-card{background:#1a2440;border-color:#334155;color:#cbd5e1}.locked-btn--ghost{background:#1a2440;color:#a5b4fc;border-color:#4338ca}.node-rotate{border-top-color:#1e293b}details img{background:#fff;border-color:#334155}}",
-    "@media(max-width:760px){main{width:calc(100% - 24px);margin:16px auto}.stats-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.copy-grid,.node-grid{grid-template-columns:1fr}.panel-header{align-items:flex-start;flex-direction:column}.section-heading{flex-direction:column}.section-lead{max-width:none}}",
+    "@media(prefers-color-scheme:dark){:root{color-scheme:dark}body{background:radial-gradient(circle at top left,#1e1b4b 0,transparent 34%),#0b1220;color:#f1f5f9}section,.topbar,.stat-card,.node-card,.subscription-card,.plan-card,.trust-item{background:#111a2e;border-color:#1e293b;color:#f1f5f9}.topbar{background:rgb(17 26 46 / .85)}.topbar nav a{background:#1a2440;border-color:#334155;color:#cbd5e1}.topbar nav a:hover{background:#24305a}.eyebrow,.section-lead,.helper,.health-line,.stat-card span,.trust-item small,small{color:#94a3b8}.stat-card strong{color:#f1f5f9}.stat-card--primary{background:linear-gradient(145deg,#1e1b4b,#111a2e);border-color:#4338ca}.summary-card{background:linear-gradient(145deg,#111a2e,#0f172a)}.announcement{background:linear-gradient(135deg,#1e1b4b,#052e22);border-color:#334155}.cap{background:#1e1b4b;border-color:#4338ca;color:#a5b4fc}.status-pill{background:#064e3b;color:#d1fae5}.status-pill--warning{background:#78350f;color:#fef3c7}.plan-card--hot{background:linear-gradient(160deg,#1e1b4b,#111a2e)}.plan-card:hover{background:#1a2440}.plan-card:has(input:checked){background:linear-gradient(160deg,#1e1b4b,#1a2440)}.plan-tag{background:#064e3b;color:#d1fae5}.qr-card{background:#1a2440;border-color:#334155}.qr{border-color:#334155;color:#94a3b8}.buy-label input,.buy-label select,.copy-row input{background:#0b1220;border-color:#334155;color:#f1f5f9}.locked-card{background:#1a2440;border-color:#334155;color:#cbd5e1}.locked-btn--ghost{background:#1a2440;color:#a5b4fc;border-color:#4338ca}.node-rotate{border-top-color:#1e293b}.order-card{background:#1a2440;border-color:#334155}.order-meta{color:#94a3b8}.order-meta strong{color:#f1f5f9}details img{background:#fff;border-color:#334155}}",
+    "@media(max-width:760px){main{width:calc(100% - 24px);margin:16px auto}.stats-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.copy-grid,.node-grid,.node-main{grid-template-columns:1fr}.node-main .node-qr{margin:0 auto}.panel-header{align-items:flex-start;flex-direction:column}.section-heading{flex-direction:column}.section-lead{max-width:none}}",
     "@media(max-width:420px){main{width:calc(100% - 20px)}section{padding:16px}.announcement{padding:12px}.copy-row{flex-direction:column}.copy-row button{width:100%}}",
     "@media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;transition-duration:.01ms!important}}",
-    '</style></head><body><main class="panel-shell"><header class="topbar"><a class="brand" href="/buy">全球优选节点</a><nav aria-label="\u7528\u6237\u5BFC\u822A"><a href="#usage-title">\u6982\u89C8</a><a href="#buy-heading">\u8D2D\u4E70\u6D41\u91CF</a><a href="#nodes-heading">\u6211\u7684\u8BA2\u9605\u8282\u70B9</a><a href="#buy-heading">\u6211\u7684\u8BA2\u5355</a></nav></header>',
-    '<aside class="announcement" aria-label="\u670D\u52A1\u516C\u544A"><strong>\u516C\u544A</strong><p>',
-    e(cfg.announcement || "\u6682\u65E0\u516C\u544A"),
-    '</p></aside><header class="panel-header"><div><p class="eyebrow">全球优选节点 \xB7 \u670D\u52A1\u9762\u677F</p><h1>',
-    e(normalizeCountryLabel(cfg.country)),
-    '</h1></div><span class="' + statusClass + '">' + e(status) + "</span></header>",
-    capBadges,
-    '<section class="summary-card" aria-labelledby="usage-title"><div class="section-heading"><div><p class="eyebrow">\u8D26\u53F7\u6982\u89C8</p><h2 id="usage-title">\u6D41\u91CF\u4E0E\u6709\u6548\u671F</h2></div><p class="section-lead">\u7EDF\u8BA1\u5DF2\u8F6C\u53D1\u7684\u6709\u6548\u8F7D\u8377\uFF1B\u6D41\u91CF\u4E3A\u6574\u4E2A\u8D26\u53F7\u5171\u7528\u989D\u5EA6\u3002</p></div>',
-    '<div class="stats-grid"><div class="stat-card stat-card--primary"><span>\u5269\u4F59\u6D41\u91CF</span><strong>',
-    (usage.remaining / GIB).toFixed(2),
-    ' GB</strong></div><div class="stat-card"><span>\u603B\u6D41\u91CF</span><strong>',
-    (cfg.total / GIB).toFixed(2),
-    ' GB</strong></div><div class="stat-card"><span>\u5269\u4F59\u65F6\u95F4</span><strong>',
-    usage.remainingDays.toFixed(1),
-    ' \u5929</strong></div><div class="stat-card"><span>\u5230\u671F\u65F6\u95F4</span><strong>',
-    e(new Date(cfg.expires).toISOString().slice(0,10)),
-    '</strong></div></div><label class="sr-only" for="usage-progress">\u6D41\u91CF\u4F7F\u7528\u8FDB\u5EA6</label><progress id="usage-progress" class="usage-progress" style="accent-color:', (cfg.total && usage.remaining/cfg.total<=0.05 ? "#DC2626" : cfg.total && usage.remaining/cfg.total<=0.2 ? "#D97706" : "#2563EB"), '" max="',
-    Math.max(cfg.total, 1),
-    '" value="',
-    Math.min(usage.used, cfg.total),
-    '" aria-label="\u6D41\u91CF\u4F7F\u7528\u60C5\u51B5"></progress><p class="helper">\u989D\u5EA6\u6309\u5B9E\u9645\u8F6C\u53D1\u7684\u6709\u6548\u8F7D\u8377\u7EDF\u8BA1\u3002</p></section>',
-    '<section aria-labelledby="nodes-heading"><div class="section-heading"><div><p class="eyebrow">\u8282\u70B9\u5217\u8868</p><h2 id="nodes-heading">\u76F4\u63A5\u8282\u70B9</h2></div><p class="section-lead">\u6309\u8D26\u53F7\u56FD\u5BB6\u751F\u6210\u7684\u76F4\u63A5\u8282\u70B9\u94FE\u63A5\uFF0C\u8BF7\u50CF\u5BC6\u7801\u4E00\u6837\u4FDD\u7BA1\u3002</p></div>' + (!locked && nodeFields.length ? '<p><button type="button" data-copy-all aria-label="复制节点" style="min-height:46px;padding:11px 20px;border:0;border-radius:12px;background:linear-gradient(135deg,#2563EB,#7C3AED);color:#fff;cursor:pointer;font:inherit;font-weight:700;box-shadow:0 8px 20px #2563eb33">复制节点</button></p>' : '') + '<div class="node-grid">',
+    "/* v39 浅色排版美化 */main{max-width:1080px}section{padding:22px;margin:16px 0}.topbar{padding:12px 16px;margin-bottom:14px}.announcement{padding:12px 16px;margin-bottom:14px}.panel-header{margin-bottom:14px}.cap-row{margin-bottom:14px;gap:8px}.section-heading{align-items:center;margin-bottom:16px}.section-lead{text-align:right}.stats-grid{gap:14px;margin:0}.stat-card{display:flex;flex-direction:column;justify-content:center;min-height:96px;padding:16px 18px}.stat-card strong{margin-top:6px;line-height:1.2}.usage-progress{margin:16px 0 8px}.node-card,.subscription-card{padding:18px}.node-card h3{margin-bottom:14px;font-size:1.05rem}.node-main{grid-template-columns:300px minmax(0,1fr);gap:20px;align-items:stretch}.node-main .node-qr{margin:0;height:100%;display:flex;flex-direction:column;justify-content:center}.node-side{display:flex;flex-direction:column;gap:14px;min-width:0}.node-side .copy-item{margin-top:0}.node-side .health-line{margin:0;padding:10px 14px;border:1px solid #e1e8f0;border-radius:12px;background:#f8fafc;font-size:.86rem;line-height:1.55}.copy-row input{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.8rem}.order-list{display:flex;flex-direction:column;gap:12px}.order-card{padding:16px 18px}.order-card h3{margin-bottom:10px}.order-meta{gap:8px 20px;line-height:1.6}.order-detail-link{display:inline-flex;align-items:center;min-height:38px;padding:7px 16px;border-radius:999px;background:#eff6ff;border:1px solid #bfdbfe;color:#2563eb;text-decoration:none;font-weight:700;font-size:.9rem;white-space:nowrap}.order-detail-link:hover{background:#dbeafe}.trust-grid,.plan-grid{align-items:stretch}.trust-item,.plan-card{height:100%}.buy-label{margin-top:16px}.buy-submit{margin-top:18px}@media(max-width:760px){section{padding:18px}.section-heading{align-items:flex-start}.section-lead{text-align:left}.node-main{grid-template-columns:1fr}.node-main .node-qr{max-width:340px;margin:0 auto;width:100%;height:auto}.stat-card{min-height:84px}}@media(prefers-color-scheme:dark){.node-side .health-line{background:#1a2440;border-color:#334155}.order-detail-link{background:#1e1b4b;border-color:#4338ca;color:#a5b4fc}.order-detail-link:hover{background:#24305a}}",
+    "/* v42 参考稿排版布局：只改布局/间距/网格，不换底色配色 */main{max-width:1120px;display:flex;flex-direction:column;gap:24px;padding-bottom:48px}.topbar{margin:0}.announcement{margin:0}section{margin:0;padding:24px 26px;scroll-margin-top:16px}.page-header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:16px;margin:0;padding:2px 2px 6px}.page-brand{display:flex;align-items:center;gap:14px;min-width:0;flex-wrap:wrap}.brand-logo{width:48px;height:48px;flex:none;display:grid;place-items:center;font-size:24px;line-height:1}.page-brand h1{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0}.header-side{display:flex;flex-direction:column;align-items:flex-end;gap:10px}.cap-row{margin:0;justify-content:flex-end}.stats-grid{grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:14px}.stat-card{padding:16px 18px}.stat-card span{font-size:.72rem;font-weight:700;letter-spacing:.05em}.stat-card strong{font-size:1.5rem}.node-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:18px}.node-card{padding:20px}.node-card-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:16px}.node-card-head h3{margin:0;font-size:1rem}.node-main{grid-template-columns:280px minmax(0,1fr);gap:20px}.two-col{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px;align-items:start}.two-col>section{margin:0;min-width:0}.two-col .plan-grid,.two-col .trust-grid,.two-col .qr-grid{grid-template-columns:repeat(2,minmax(0,1fr))}@media(max-width:900px){.two-col{grid-template-columns:1fr}}@media(max-width:760px){main{gap:18px}section{padding:20px 18px}.header-side{align-items:flex-start}.cap-row{justify-content:flex-start}.node-main{grid-template-columns:1fr}.two-col .plan-grid,.two-col .trust-grid,.two-col .qr-grid{grid-template-columns:1fr}.brand-logo{width:42px;height:42px;font-size:21px}.stat-card strong{font-size:1.3rem}}@media(max-width:560px){main{gap:16px}}",
+    "/* v44 重新设计：单列信息流 / 左选右付 / 操作优先 */.checkout-layout{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(300px,.95fr);gap:24px;align-items:start}.checkout-main{min-width:0}.checkout-side{position:sticky;top:84px;min-width:0;padding:22px;border:1.5px solid #2563eb;border-radius:20px;background:#eff6ff}.checkout-side .qr-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:14px 0}.checkout-side .qr-card{padding:12px;background:#fff}.checkout-side .buy-submit{width:100%;min-height:52px}.step-block{margin:0 0 26px}.step-block:last-child{margin-bottom:0}.step-title{display:flex;align-items:center;gap:10px;margin:0 0 14px;font-size:1.02rem}.step-no{flex:none;display:grid;place-items:center;width:28px;height:28px;border-radius:50%;background:linear-gradient(135deg,#2563eb,#7c3aed);color:#fff;font-size:.85rem;font-weight:800}.plan-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.plan-card{flex-direction:column;gap:6px;padding:20px 18px 16px}.plan-card input{position:absolute;top:14px;right:14px;margin:0;width:18px;height:18px}.plan-name{font-size:.95rem;font-weight:750;padding-right:26px}.plan-traffic{font-size:1.7rem;font-weight:850;letter-spacing:-.03em;line-height:1.1}.plan-traffic small{font-size:.85rem;font-weight:650;color:#526273}.plan-meta{color:#526273;font-size:.85rem;font-weight:500}.plan-price{margin-top:auto;padding-top:10px;font-size:1.35rem;font-weight:850;color:#2563eb}.plan-price small{font-size:.8rem;font-weight:600;color:#526273}.trust-grid{grid-template-columns:repeat(4,minmax(0,1fr))}.assurance{margin:14px 0 0;padding:0;list-style:none;color:#526273;font-size:.85rem;line-height:1.9}.quick-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px}.quick-actions a{display:inline-flex;align-items:center;min-height:44px;padding:10px 18px;border-radius:12px;background:linear-gradient(135deg,#2563eb,#7c3aed);color:#fff;text-decoration:none;font-weight:700}.quick-actions a.ghost{background:#fff;color:#2563eb;border:1px solid #bfdbfe}@media(max-width:1080px){.trust-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:900px){.checkout-layout{grid-template-columns:1fr}.checkout-side{position:static}.plan-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:560px){.plan-grid,.trust-grid{grid-template-columns:1fr}.checkout-side .qr-grid{grid-template-columns:1fr}}@media(prefers-color-scheme:dark){.checkout-side{background:#1e1b4b;border-color:#4338ca}.checkout-side .qr-card{background:#111a2e}.plan-price{color:#a5b4fc}.plan-traffic small,.plan-meta,.plan-price small,.assurance{color:#94a3b8}.quick-actions a.ghost{background:#1a2440;border-color:#334155;color:#a5b4fc}}",
+    "/* v46 整体重设计（克制版） */main{max-width:1120px;gap:18px;padding-bottom:44px}section{padding:22px 24px;border-radius:16px;box-shadow:0 4px 16px #17243708}.section-heading{align-items:flex-start;margin-bottom:14px}.section-lead{max-width:38ch;text-align:left;font-size:.88rem;line-height:1.55}.quick-actions{gap:8px;margin-top:14px}.quick-actions a{min-height:40px;padding:8px 16px;border-radius:10px;font-size:.92rem}.stats-grid{gap:12px}.stat-card{min-height:88px;padding:14px 16px}.trust-grid{grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:0 0 18px}.trust-item{padding:13px;gap:10px;border-radius:12px;box-shadow:none}.trust-item .trust-icon{width:36px;height:36px;font-size:16px;border-radius:10px;box-shadow:none}.trust-item strong{font-size:.9rem}.trust-item small{font-size:.8rem}.checkout-layout{grid-template-columns:minmax(0,1.5fr) minmax(300px,.9fr);gap:20px}.checkout-side{padding:20px;border:1px solid #cbd5e1;border-radius:16px;background:#f8fafc}.checkout-side .buy-submit{min-height:48px}.step-block{margin:0 0 22px}.step-title{margin-bottom:12px;font-size:1rem}.step-no{width:26px;height:26px;font-size:.8rem}.plan-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:0}.plan-card{padding:16px 16px 14px;border-radius:14px}.plan-traffic{font-size:1.45rem}.plan-price{font-size:1.2rem;padding-top:8px}.country-field{max-width:520px}.country-label{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:0 0 8px}.country-label label{margin:0;font-size:.92rem;font-weight:700}.country-label span{color:#64748b;font-size:.82rem;font-weight:500}.country-select{display:block;width:100%;min-height:52px;padding:12px 40px 12px 14px;border:1.5px solid #94a3b8;border-radius:12px;background:#fff;color:#172437;font:inherit;font-size:1.05rem;font-weight:650;line-height:1.35;cursor:pointer}.country-select:invalid{color:#64748b;font-weight:600}.country-select:focus{outline:none;border-color:#2563eb;box-shadow:0 0 0 3px #bfdbfe}.order-card{padding:16px 18px;border-radius:12px;background:#fff}.order-card h3{margin-bottom:8px;font-size:.98rem}.order-meta{gap:4px 18px;font-size:.88rem;line-height:1.6}.node-card{padding:16px}.node-main{gap:18px}@media(max-width:1080px){.trust-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:900px){.checkout-layout{grid-template-columns:1fr}.checkout-side{position:static}.plan-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:760px){section{padding:18px}.section-heading{flex-direction:column;gap:6px}.country-field{max-width:none}}@media(max-width:560px){.plan-grid,.trust-grid{grid-template-columns:1fr}}@media(prefers-color-scheme:dark){.checkout-side{background:#111a2e;border-color:#334155}.country-select{background:#111a2e;border-color:#475569;color:#f1f5f9}.country-select:invalid{color:#94a3b8}.country-label span{color:#94a3b8}.order-card{background:#111a2e}}",
+    v48Css,
+    "/* v49 国家前置/流量与有效期球体/备用加亮/底色按v45 */"
+    + "body{background:radial-gradient(circle at top left,#e0f2fe 0,transparent 34%),#f4f7fb;color:#172437}"
+    + "section{background:#fff;border-color:#e1e8f0}.summary-card{background:linear-gradient(145deg,#fff,#f8fbff)}"
+    + ".checkout-side{border:1.5px solid #2563eb;background:#eff6ff}.checkout-side .qr-card{background:#fff}"
+    + ".step-block--country{padding:18px;border:1.5px solid #bfdbfe;border-radius:16px;background:linear-gradient(145deg,#eff6ff,#f5f3ff)}"
+    + ".step-block--country .country-field{max-width:none}.step-block--country .country-select{border-color:#93c5fd;background:#fff}"
+    + ".overview-orbs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;align-items:start;justify-items:center;padding:22px 18px}"
+    + ".orb-wrap{margin:0;text-align:center;min-width:0}"
+    + ".orb{--fill:100%;position:relative;width:min(190px,38vw);aspect-ratio:1;border-radius:50%;overflow:hidden;margin:0 auto;border:1px solid rgb(255 255 255/.9);background:radial-gradient(circle at 32% 26%,rgb(255 255 255/.95),rgb(219 234 254/.55) 42%,rgb(191 219 254/.35) 72%,rgb(147 197 253/.45));box-shadow:inset 0 -18px 34px rgb(37 99 235/.18),inset 0 14px 24px rgb(255 255 255/.75),0 22px 38px -18px rgb(37 99 235/.55)}"
+    + ".orb-liquid{position:absolute;left:-12%;right:-12%;bottom:0;height:var(--fill);background:linear-gradient(180deg,rgb(96 165 250/.72),rgb(37 99 235/.92) 55%,rgb(124 58 237/.95));border-radius:42% 58% 0 0/18px 22px 0 0;box-shadow:0 -6px 18px rgb(96 165 250/.45)}"
+    + ".orb--time .orb-liquid{background:linear-gradient(180deg,rgb(52 211 153/.68),rgb(16 185 129/.9) 55%,rgb(37 99 235/.92))}"
+    + ".orb--warning .orb-liquid{background:linear-gradient(180deg,rgb(251 191 36/.78),rgb(245 158 11/.95) 60%,rgb(234 88 12/.95))}"
+    + ".orb--danger .orb-liquid{background:linear-gradient(180deg,rgb(248 113 113/.82),rgb(220 38 38/.96) 65%,rgb(153 27 27/.96))}"
+    + ".orb-shine{position:absolute;top:9%;left:14%;width:34%;height:22%;border-radius:50%;background:radial-gradient(ellipse at center,rgb(255 255 255/.95),rgb(255 255 255/0) 70%);transform:rotate(-24deg);pointer-events:none}"
+    + ".orb-text{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:14%;text-align:center;color:#172437;text-shadow:0 1px 10px rgb(255 255 255/.85)}"
+    + ".orb-text small{font-size:.78rem;font-weight:750;color:#33465d;line-height:1.35}"
+    + ".orb-text strong{font-size:clamp(1.55rem,4.5vw,2.15rem);line-height:1.05;letter-spacing:-.03em;font-variant-numeric:tabular-nums}"
+    + ".orb-text strong em{font-style:normal;font-size:.95rem;font-weight:750}"
+    + ".orb-wrap figcaption{margin-top:12px;color:#526273;font-size:.85rem;font-weight:650}"
+    + ".orb-note{grid-column:1/-1;text-align:center}"
+    + ".backup-highlight{display:inline-block;padding:2px 10px;border-radius:999px;background:linear-gradient(135deg,#f59e0b,#f97316);color:#fff;font-weight:850;box-shadow:0 6px 16px -6px rgb(249 115 22/.8)}"
+    + ".backup-highlight--empty{background:#e2e8f0;color:#64748b;box-shadow:none}"
+    + ".node-rotate--has-backup{border:1.5px solid #fbbf24;background:linear-gradient(145deg,#fffbeb,#fff7ed);box-shadow:0 12px 28px -16px rgb(245 158 11/.75)}"
+    + ".rotate-backup--hot{display:inline-flex;align-items:center;gap:6px;padding:7px 14px;border:0;background:linear-gradient(135deg,#f59e0b,#f97316);color:#fff;font-size:.92rem;font-weight:850;box-shadow:0 10px 22px -8px rgb(249 115 22/.9);animation:backupPulse 1.8s ease-in-out infinite}"
+    + ".rotate-backup--empty{background:#fee2e2;border-color:#fecaca;color:#991b1b;font-weight:800}"
+    + "@keyframes backupPulse{0%,100%{box-shadow:0 10px 22px -8px rgb(249 115 22/.9)}50%{box-shadow:0 10px 30px -4px rgb(249 115 22/1)}}"
+    + "@media(max-width:560px){.overview-orbs{gap:12px;padding:18px 10px}.orb{width:min(150px,40vw)}.orb-text strong{font-size:1.35rem}.orb-text small{font-size:.7rem}}"
+    + "@media(prefers-reduced-motion:reduce){.rotate-backup--hot{animation:none}}"
+    + "@media(prefers-color-scheme:dark){body{background:radial-gradient(circle at top left,#1e1b4b 0,transparent 34%),#0b1220;color:#f1f5f9}section{background:#111a2e;border-color:#1e293b}.summary-card{background:linear-gradient(145deg,#111a2e,#0f172a)}.checkout-side{background:#1e1b4b;border-color:#4338ca}.checkout-side .qr-card{background:#111a2e}.step-block--country{background:linear-gradient(145deg,#1e1b4b,#111a2e);border-color:#4338ca}.step-block--country .country-select{background:#111a2e;border-color:#475569}.orb{border-color:#334155;background:radial-gradient(circle at 32% 26%,rgb(255 255 255/.35),rgb(30 41 59/.75) 48%,rgb(15 23 42/.9))}.orb-text{color:#f8fafc;text-shadow:0 1px 12px rgb(0 0 0/.65)}.orb-text small{color:#e2e8f0}.orb-wrap figcaption{color:#94a3b8}.node-rotate--has-backup{background:linear-gradient(145deg,#451a03,#111a2e);border-color:#b45309}}",
+    "/* v50 全球500强式商业化：球体概览/国家全宽置顶/备用加亮（底色沿用v45） */"
+    + "section{border-radius:18px;box-shadow:0 1px 2px rgb(15 23 42/.05),0 12px 32px -16px rgb(15 23 42/.18)}"
+    + ".section-heading h2{font-weight:850;letter-spacing:-.02em}.eyebrow{font-weight:850;letter-spacing:.1em}"
+    + ".summary-card{background:radial-gradient(640px 300px at 88% -20%,rgb(191 219 254/.55),transparent 60%),linear-gradient(145deg,#fff,#f8fbff)}"
+    + ".overview-orbs{gap:24px;padding:28px 20px 24px;border:1px solid #dbeafe;border-radius:20px;background:radial-gradient(420px 220px at 18% 0%,rgb(219 234 254/.8),transparent 65%),radial-gradient(420px 220px at 84% 0%,rgb(209 250 229/.75),transparent 65%),linear-gradient(180deg,#fbfdff,#f4f8ff)}"
+    + ".orb{width:min(212px,40vw);border:1px solid rgb(255 255 255/.95);box-shadow:inset 0 -22px 38px rgb(37 99 235/.2),inset 0 16px 26px rgb(255 255 255/.8),0 0 0 8px rgb(255 255 255/.85),0 0 0 10px #dbeafe,0 28px 44px -20px rgb(37 99 235/.6)}"
+    + ".orb::after{content:\"\";position:absolute;inset:11px;border-radius:50%;border:1px solid rgb(255 255 255/.55);box-shadow:inset 0 0 24px rgb(255 255 255/.35);pointer-events:none}"
+    + ".orb-liquid{animation:orbWave 7s ease-in-out infinite alternate;transform-origin:50% 100%}"
+    + "@keyframes orbWave{from{transform:translateX(-1.5%) rotate(-.8deg)}to{transform:translateX(1.5%) rotate(.8deg)}}"
+    + ".orb-text{inset:auto;left:50%;top:50%;transform:translate(-50%,-50%);width:74%;padding:15px 10px 13px;border-radius:22px;background:rgb(255 255 255/.8);border:1px solid rgb(255 255 255/.9);box-shadow:0 14px 30px -14px rgb(15 23 42/.45);backdrop-filter:blur(9px);-webkit-backdrop-filter:blur(9px);text-shadow:none}"
+    + ".orb-wrap figcaption{margin-top:18px;font-weight:750}"
+    + ".country-banner{display:grid;grid-template-columns:minmax(190px,.72fr) minmax(0,1.28fr);column-gap:30px;align-items:center;margin:0 0 22px;padding:20px 22px;border:1.5px solid #93c5fd;border-radius:18px;background:linear-gradient(120deg,#eff6ff,#eef2ff 55%,#f5f3ff);box-shadow:0 14px 30px -18px rgb(37 99 235/.55)}"
+    + ".country-banner .step-title{margin:0;font-size:1.08rem;font-weight:850}.country-banner .country-field{grid-column:2;grid-row:1/span 2;max-width:none;width:100%}"
+    + ".country-banner .country-select{min-height:56px;font-size:1.08rem;font-weight:750;border-radius:14px}"
+    + ".plan-card{border-radius:16px;transition:border-color .18s,box-shadow .18s,transform .18s}.plan-card:hover{transform:translateY(-3px);box-shadow:0 16px 32px -18px rgb(79 70 229/.45)}"
+    + ".checkout-side{border-radius:18px;box-shadow:0 1px 2px rgb(15 23 42/.05),0 12px 32px -16px rgb(15 23 42/.18)}.checkout-side .buy-submit{border-radius:14px;font-weight:800;box-shadow:0 12px 24px -10px rgb(79 70 229/.65)}"
+    + ".backup-highlight{display:inline-flex;align-items:center;gap:7px;padding:5px 13px;font-size:.92rem;animation:backupPulse 1.8s ease-in-out infinite}"
+    + ".backup-highlight::before,.rotate-backup--hot::before{content:\"\";width:8px;height:8px;border-radius:50%;background:#fff;box-shadow:0 0 0 4px rgb(255 255 255/.35);animation:backupDot 1.2s ease-in-out infinite}"
+    + "@keyframes backupDot{0%,100%{opacity:1}50%{opacity:.45}}"
+    + ".rotate-backup--hot{padding:9px 16px;font-size:.95rem}.node-rotate--has-backup{border-left:6px solid #f97316}"
+    + ".trust-item{border-radius:14px;transition:transform .18s,box-shadow .18s}.trust-item:hover{transform:translateY(-2px);box-shadow:0 12px 28px -16px rgb(15 23 42/.3)}"
+    + "button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid rgb(79 70 229/.35);outline-offset:2px}"
+    + "@media(max-width:760px){.country-banner{grid-template-columns:minmax(0,1fr);row-gap:12px;padding:18px}.country-banner .country-field{grid-column:1;grid-row:auto}.overview-orbs{gap:14px;padding:22px 12px 18px}}"
+    + "@media(prefers-reduced-motion:reduce){.orb-liquid,.backup-highlight,.backup-highlight::before,.rotate-backup--hot::before{animation:none}.plan-card,.trust-item{transition:none}.plan-card:hover,.trust-item:hover{transform:none}}"
+    + "@media(prefers-color-scheme:dark){.summary-card{background:linear-gradient(145deg,#111a2e,#0f172a)}.overview-orbs{background:linear-gradient(180deg,#111a2e,#0f172a);border-color:#1e293b}.orb{box-shadow:inset 0 -22px 38px rgb(0 0 0/.45),0 0 0 8px rgb(17 26 46/.9),0 0 0 10px #1e293b,0 28px 44px -20px rgb(0 0 0/.8)}.orb-text{background:rgb(15 23 42/.62);border-color:rgb(148 163 184/.35)}.country-banner{background:linear-gradient(120deg,#1e1b4b,#111a2e);border-color:#4338ca}}",
+    "/* v51 备用提醒调暗克制：浅琥珀底+深琥珀字，去渐变/发光/呼吸动画 */"
+    + ".backup-highlight{padding:3px 10px;background:#fffbeb;border:1px solid #fde68a;color:#92400e;font-size:.85rem;font-weight:700;box-shadow:none;animation:none}"
+    + ".backup-highlight::before,.rotate-backup--hot::before{width:6px;height:6px;background:#d97706;box-shadow:none;animation:none}"
+    + ".rotate-backup--hot{padding:5px 12px;background:#fffbeb;border:1px solid #fde68a;color:#92400e;font-size:.85rem;font-weight:700;box-shadow:none;animation:none}"
+    + ".node-rotate--has-backup{border:1px solid #fde68a;border-left:3px solid #f59e0b;background:#fffdf5;box-shadow:none}"
+    + ".backup-highlight--empty{background:#f1f5f9;border-color:#e2e8f0;color:#64748b}.backup-highlight--empty::before{background:#94a3b8}"
+    + "@media(prefers-color-scheme:dark){.backup-highlight,.rotate-backup--hot{background:rgb(120 53 15/.35);border-color:rgb(146 64 14/.6);color:#fcd34d}.backup-highlight::before,.rotate-backup--hot::before{background:#f59e0b}.node-rotate--has-backup{background:#111a2e;border-color:#334155;border-left:3px solid #b45309}.backup-highlight--empty{background:rgb(51 65 85/.5);border-color:#334155;color:#94a3b8}.backup-highlight--empty::before{background:#64748b}}",
+    '</style></head><body><main class="panel-shell">',
+    headerHtml,
+    overviewHtml,
+    nodesHeadingHtml,
     nodesHtml,
     '</div><p id="notice" role="status" aria-live="polite"></p>',
-    !locked && account?.source === "user" && cfg.nodeTotal ? '<div class="node-rotate" aria-labelledby="node-rotate-heading"><div class="section-heading"><div><p class="eyebrow">节点轮换</p><h2 id="node-rotate-heading">申请轮换节点</h2></div><p class="section-lead">当前显示 1 条节点，剩余备用节点 ' + (cfg.nodeRemaining ?? 0) + ' 条。轮换时同时更换 UUID，旧节点链接彻底作废，请使用新节点，并收藏跳转后的新页面。</p></div>' + ((cfg.nodeRemaining ?? 0) > 0 ? '<form class="rotate-form" method="post" action="' + e(origin + "/" + cfg.uuid + "/rotate-node") + '"><button type="submit">申请轮换节点</button></form>' : '<p class="helper">备用节点已用完，请联系商家。</p>') + '</div>' : "",
+    "",
     '</section>',
     buySection,
+    ordersHtml,
     '</main><script nonce="' + nonce + '">',
-    "document.addEventListener('click',async event=>{const button=event.target instanceof Element?event.target.closest('button[data-copy],button[data-copy-all]'):null;if(!button)return;const notice=document.getElementById('notice');if(!notice)return;const all=button.hasAttribute('data-copy-all');const input=all?null:document.getElementById(button.dataset.copy);if(!all&&!input)return;const text=all?[...document.querySelectorAll('input[id^=\"nuri-\"]')].map(el=>el.value).join('\n'):input.value;try{await navigator.clipboard.writeText(text);notice.textContent=button.getAttribute('aria-label')+'\u6210\u529F';}catch{if(input){input.focus();input.select();}notice.textContent='\u590D\u5236\u672A\u81EA\u52A8\u5B8C\u6210\uFF0C\u5185\u5BB9\u5DF2\u9009\u4E2D\uFF0C\u8BF7\u6309 Ctrl+C \u590D\u5236';}});",
+    "document.addEventListener('click',async event=>{const button=event.target instanceof Element?event.target.closest('button[data-copy]'):null;if(!button)return;const notice=document.getElementById('notice');if(!notice)return;const input=document.getElementById(button.dataset.copy);if(!input)return;const text=input.value;try{await navigator.clipboard.writeText(text);notice.textContent=button.getAttribute('aria-label')+'\u6210\u529F';}catch{if(input){input.focus();input.select();}notice.textContent='\u590D\u5236\u672A\u81EA\u52A8\u5B8C\u6210\uFF0C\u5185\u5BB9\u5DF2\u9009\u4E2D\uFF0C\u8BF7\u6309 Ctrl+C \u590D\u5236';}});",
     "<\/script></body></html>"
   ].join("");
   return response(html, 200, "text/html; charset=utf-8", { "Content-Security-Policy": "default-src 'none'; img-src 'self' https:; style-src 'nonce-" + nonce + "'; script-src 'nonce-" + nonce + "'" + (cfg.turnstileSiteKey ? " https://challenges.cloudflare.com" : "") + (cfg.turnstileSiteKey ? "; frame-src https://challenges.cloudflare.com" : "") + "; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" });
