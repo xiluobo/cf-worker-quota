@@ -443,6 +443,11 @@ async function approveOrder(db, orderId) {
       WHERE id = ? AND status = 'pending' RETURNING id`).bind(uuid, activated, order.id).first();
     if (!claimed) return { order: await getOrder(db, order.id), provisioned: false };
   }
+  if (order.status !== "pending") {
+    const existing = uuid ? await db.prepare("SELECT uuid FROM users WHERE uuid = ?").bind(uuid).first() : null;
+    if (!existing) throw new PublicError("Order account no longer exists", 410);
+    return { order: { ...order, status: "active", uuid, activated_ms: activated }, provisioned: false };
+  }
   const expires = activated + order.days * 864e5;
   await db.prepare(`INSERT OR IGNORE INTO users (uuid, total_bytes, used_bytes, expires_ms, country, status, created_ms, note)
     VALUES (?, ?, 0, ?, ?, 'active', ?, ?)`).bind(uuid, Math.round(order.traffic_gb * GIB), expires, order.country, activated, "order:" + order.id).first();
@@ -538,6 +543,34 @@ async function findUserByPrefix(db, prefix) {
   return list.length ? list[0].uuid : null;
 }
 __name(findUserByPrefix, "findUserByPrefix");
+async function deleteUserAccount(db, uuidRaw, ownerUuid = "") {
+  const uuid = String(uuidRaw || "").trim().toLowerCase();
+  if (!UUID_RE.test(uuid)) throw new PublicError("Invalid UUID", 400);
+  const owner = String(ownerUuid || "").trim().toLowerCase();
+  if (owner && equalUUID(uuid, owner)) throw new PublicError("Owner account cannot be deleted", 403);
+  // node_rotation is created lazily elsewhere; make sure the batch below
+  // cannot fail (and leave the user half-deleted) on a database without it.
+  await db.prepare("CREATE TABLE IF NOT EXISTS node_rotation (uuid TEXT PRIMARY KEY, idx INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0)").bind().first();
+  const statements = [
+    db.prepare("DELETE FROM orders WHERE uuid = ?").bind(uuid),
+    db.prepare("DELETE FROM traffic WHERE uuid = ?").bind(uuid),
+    db.prepare("DELETE FROM user_meta WHERE uuid = ?").bind(uuid),
+    db.prepare("DELETE FROM node_rotation WHERE uuid = ?").bind(uuid),
+    db.prepare("DELETE FROM connections WHERE uuid = ?").bind(uuid),
+    db.prepare("DELETE FROM usage_marks WHERE uuid = ?").bind(uuid),
+    db.prepare("DELETE FROM users WHERE uuid = ?").bind(uuid)
+  ];
+  // D1 batch is atomic: either every linked row (including orders, so the
+  // account cannot be re-provisioned from a stale order) and the user row
+  // are gone, or nothing is. Once users is gone, resolveAccount() returns
+  // null and the UUID is rejected for new VLESS connections.
+  if (typeof db.batch === "function") await db.batch(statements);
+  else for (const statement of statements) await statement.first();
+  const remaining = await db.prepare("SELECT uuid FROM users WHERE uuid = ?").bind(uuid).first();
+  if (remaining) throw new PublicError("User deletion did not take effect", 503);
+  return uuid;
+}
+__name(deleteUserAccount, "deleteUserAccount");
 var CONN_TTL_MS = 18e4;
 async function registerConnection(db, uuid, maxConnections) {
   const now = Date.now();
@@ -2193,11 +2226,8 @@ async function adminUserAction(request, db, cfg, url) {
       await db.prepare("UPDATE users SET total_bytes = ?, expires_ms = ?, country = ?, note = ? WHERE uuid = ?").bind(newTotal, newExpiry, country || cur.country || "", note, uuid).first();
       await auditLog(db, "service", uuid, `add_gb=${addGb} add_days=${addDays} country=${country || cur.country || ""} note=${note}`, ip);
     } else if (action === "delete") {
-      await db.prepare("DELETE FROM users WHERE uuid = ?").bind(uuid).first();
-      await db.prepare("DELETE FROM connections WHERE uuid = ?").bind(uuid).first();
-      await db.prepare("DELETE FROM user_meta WHERE uuid = ?").bind(uuid).first();
-      await db.prepare("DELETE FROM usage_marks WHERE uuid = ?").bind(uuid).first();
-      await auditLog(db, "delete_user", uuid, "user deleted by admin", ip);
+      await deleteUserAccount(db, uuid, cfg.uuid);
+      await auditLog(db, "delete_user", uuid, "user and linked orders/traffic/meta/rotation deleted by admin; UUID revoked", ip);
     } else if (action === "disable" || action === "enable") {
       const status = action === "disable" ? "disabled" : "active";
       await db.prepare("UPDATE users SET status = ? WHERE uuid = ?").bind(status, uuid).first();
@@ -2329,7 +2359,8 @@ function openTunnel(request, cfg, db, ctx) {
   ws.accept();
   let stopped = false, pending = 0, header = new Uint8Array(), dnsBuffer = new Uint8Array();
   let destination = null, socket = null, writer = null, sentHeader = false;
-  let chain = Promise.resolve(), expiryTimer, idleTimer;
+  let chain = Promise.resolve(), expiryTimer, idleTimer, accountTimer;
+  let lastAccountCheck = 0, accountCheck = null;
   const abort = new AbortController();
   let account = null, effCfg = cfg, ledger = null, connId = null, lastSeenUpdate = 0;
   function stop(code = 1e3, reason = "Connection closed") {
@@ -2338,6 +2369,7 @@ function openTunnel(request, cfg, db, ctx) {
     try {
       clearTimeout(expiryTimer);
       clearTimeout(idleTimer);
+      clearTimeout(accountTimer);
     } catch {
     }
     if (ledger) {
@@ -2399,6 +2431,54 @@ function openTunnel(request, cfg, db, ctx) {
     }
   }
   __name(scheduleExpiry, "scheduleExpiry");
+  // A deleted/disabled customer must lose already-open tunnels too, not
+  // just new connections: re-check the users row in D1 every few seconds
+  // (and on traffic via authorize) and drop the tunnel if it is gone.
+  async function revalidateAccount(force = false) {
+    if (!account || account.source !== "user") return;
+    const now = Date.now();
+    if (!force && now - lastAccountCheck < 5e3) return;
+    if (accountCheck) return accountCheck;
+    lastAccountCheck = now;
+    accountCheck = (async () => {
+      let resolved;
+      try {
+        resolved = await resolveAccount(db, cfg, account.uuid);
+      } catch (error) {
+        throw storageError(error);
+      }
+      if (!resolved) throw new PublicError("Invalid user", 403);
+      if (resolved.status !== "active") throw new PublicError("Account disabled", 403);
+      const usage = accountUsage(resolved);
+      if (usage.expired) throw new PublicError("Subscription expired", 403);
+      if (usage.exhausted) throw new PublicError("Quota exhausted", 403);
+      account = resolved;
+      effCfg = { ...effCfg, total: resolved.total, expires: resolved.expires };
+      if (ledger) {
+        ledger.cfg.total = resolved.total;
+        ledger.cfg.expires = resolved.expires;
+      }
+    })();
+    try {
+      await accountCheck;
+    } finally {
+      accountCheck = null;
+    }
+  }
+  __name(revalidateAccount, "revalidateAccount");
+  function scheduleAccountCheck() {
+    try {
+      clearTimeout(accountTimer);
+      accountTimer = setTimeout(() => {
+        if (stopped) return;
+        revalidateAccount(true).then(() => {
+          if (!stopped) scheduleAccountCheck();
+        }).catch(fail);
+      }, 5e3);
+    } catch {
+    }
+  }
+  __name(scheduleAccountCheck, "scheduleAccountCheck");
   function fail(error) {
     try {
       if (!(error instanceof PublicError)) logError(error, request, "tunnel_failed");
@@ -2418,6 +2498,7 @@ function openTunnel(request, cfg, db, ctx) {
   async function authorize(n) {
     if (stopped) throw new PublicError("Connection closed");
     if (!ledger) throw new PublicError("Connection not ready");
+    await revalidateAccount();
     await ledger.authorize(n);
     if (stopped || Date.now() >= effCfg.expires) throw new PublicError("Subscription expired or connection closed");
     touch();
@@ -2586,9 +2667,11 @@ function openTunnel(request, cfg, db, ctx) {
           throw new PublicError("Quota exhausted", 403);
         }
         account = resolved;
+        lastAccountCheck = Date.now();
         effCfg = effectiveConfig(cfg, account);
         ledger = new UsageLedger(db, effCfg, account.used, { onFlushError: /* @__PURE__ */ __name((error) => fail(error), "onFlushError") });
         scheduleExpiry();
+        if (account.source === "user") scheduleAccountCheck();
         if (account.source === "user") {
           connId = await registerConnection(db, account.uuid, cfg.maxConnections);
           if (connId) lastSeenUpdate = Date.now();
@@ -3674,6 +3757,7 @@ export {
   clientIP,
   countryLabel,
   createOrderRow,
+  deleteUserAccount,
   decodeEarlyData,
   worker_default as default,
   displayName,
