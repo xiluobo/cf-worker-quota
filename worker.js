@@ -975,15 +975,16 @@ async function handleRequest(request, env, ctx) {
   if (!env || typeof env !== "object") throw new PublicError("Worker environment unavailable", 503);
   const url = new URL(request.url);
   const ws = request.method === "GET" && request.headers.get("Upgrade")?.toLowerCase() === "websocket";
+  // v54 安全：裸 /admin* 一律 404，绝不跳转暴露隐藏 UUID 管理员入口；
+  // 管理员只能经 /<站长UUID>/admin/* 进入（下方 kind==="admin" 且 UUID 匹配才放行）。
+  if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) return response("Not found", 404);
   if ((request.method === "GET" || request.method === "HEAD") && url.pathname === "/" && !ws) {
     return new Response(null, { status: 302, headers: { Location: "/buy", "Cache-Control": "no-store" } });
   }
   const cfg = readConfig(env);
   const parts = url.pathname.split("/");
-  // 路由整合：客户面板 /dashboard*、管理员入口 /admin（旧路由保留兼容）
+  // 路由整合：客户面板 /dashboard*；管理员仅隐藏 UUID 路径 /<uuid>/admin/*，裸 /admin 已在上方 404
   if (!ws && (request.method === "GET" || request.method === "HEAD")) {
-    const redirect = (to) => new Response(null, { status: 302, headers: { Location: to, "Cache-Control": "no-store" } });
-    if (url.pathname === "/admin" || url.pathname === "/admin/") return redirect("/" + cfg.uuid + "/admin/users");
     // 客户一页：订单 + 流量 + 节点都在 /<uuid> 流量页，顶部按钮锚点跳段；
     // /dashboard* 只做入口，按 Cookie 订单直达该页对应锚点段。
     if (url.pathname === "/dashboard") return renderCustomerEntry(request, database(env), "overview");
