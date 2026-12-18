@@ -1090,8 +1090,8 @@ __name(handleSelfRotate, "handleSelfRotate");
 function simplePage(title, body, imgSrc = "'none'", cspExtra = "", pageClass = "", headExtra = "") {
   const isAdmin = pageClass === "admin";
   const topbar = isAdmin
-    ? '<header class="topbar"><a class="brand" href="/buy"><span class="brand-mark" aria-hidden="true">◆</span><span>全球优选节点</span></a><nav class="topnav" aria-label="管理导航"><span class="topnav-label">管理后台</span></nav></header>'
-    : '<header class="topbar"><a class="brand" href="/dashboard"><span class="brand-mark" aria-hidden="true">◆</span><span>全球优选节点</span></a><nav class="topnav" aria-label="用户导航"><a href="/dashboard">概览</a><a href="/dashboard/subscription">我的节点</a><a href="/dashboard/buy">购买流量</a><a href="/dashboard/orders">我的订单</a></nav></header>';
+    ? '<header class="topbar"><a class="brand" href="https://xiluobo.dpdns.org/buy"><span class="brand-mark" aria-hidden="true">◆</span><span>全球优选节点</span></a><nav class="topnav" aria-label="管理导航"><span class="topnav-label">管理后台</span></nav></header>'
+    : '<header class="topbar"><a class="brand" href="/dashboard"><span class="brand-mark" aria-hidden="true">◆</span><span>全球优选节点</span></a><nav class="topnav" aria-label="用户导航"><a href="/dashboard">概览</a><a href="https://xiluobo.dpdns.org/buy">购买流量</a><a href="/dashboard/subscription">我的节点</a><a href="/dashboard/orders">我的订单</a></nav></header>';
   const html = `<!doctype html><html lang="zh-CN"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">${headExtra}
@@ -1500,6 +1500,36 @@ button:focus-visible,.btn:focus-visible,a:focus-visible,select:focus-visible,inp
 @media(max-width:760px){.country-banner{grid-template-columns:minmax(0,1fr);row-gap:12px;padding:18px}.country-banner .step-hint{grid-column:1;margin-left:38px}.country-banner .country-field{grid-column:1;grid-row:auto}.buy-hero{padding:24px 20px}}
 @media(prefers-color-scheme:dark){.country-banner{background:linear-gradient(120deg,#1e1b4b,#111a2e);border-color:#4338ca}.country-banner .country-select{background:#111a2e;border-color:#475569}}
 @media(prefers-reduced-motion:reduce){.plan-card,.trust-item{transition:none}.plan-card:hover,.trust-item:hover{transform:none}}
+/* v52 手机端修复：导航四等分/防横溢/单列堆叠 */
+@media(max-width:760px){
+html,body{overflow-x:hidden}
+.topbar{flex-direction:column;align-items:stretch;gap:10px}
+.topbar nav,.topnav{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;width:100%}
+.topbar nav a,.topnav a{display:flex;align-items:center;justify-content:center;text-align:center;white-space:nowrap;padding:9px 2px;font-size:.85rem;min-height:40px}
+main{width:calc(100% - 20px)!important;max-width:100%}
+section{padding:16px 14px}
+.section-heading,.panel-header,.page-header{flex-direction:column;align-items:flex-start;gap:8px}
+.section-lead{text-align:left;max-width:none}
+.stats-grid,.overview-layout,.checkout-layout,.two-col,.node-main,.node-grid,.copy-grid{grid-template-columns:minmax(0,1fr)!important}
+.plan-grid{grid-template-columns:repeat(2,minmax(0,1fr))!important}
+.trust-grid,.metric-grid,.kv-grid{grid-template-columns:repeat(2,minmax(0,1fr))!important}
+.qr-grid,.checkout-side .qr-grid{grid-template-columns:repeat(2,minmax(0,1fr))!important}
+.checkout-side{position:static}
+.country-banner{grid-template-columns:minmax(0,1fr)!important}
+.country-field{max-width:none}
+.steps{flex-wrap:wrap;justify-content:flex-start}
+table{display:block;overflow-x:auto;max-width:100%}
+input,select,button{max-width:100%}
+.copy-row{flex-direction:column}.copy-row button{width:100%}
+.quick-actions a{flex:1 1 100%;justify-content:center}
+.order-meta,.order-head,.orders-head-side{flex-wrap:wrap}
+img{max-width:100%;height:auto}
+}
+@media(max-width:420px){
+.plan-grid,.trust-grid,.metric-grid,.kv-grid,.qr-grid,.checkout-side .qr-grid{grid-template-columns:minmax(0,1fr)!important}
+.topbar nav a,.topnav a{font-size:.8rem}
+.overview-orbs{gap:10px}.orb{width:min(140px,42vw)}
+}
 </style>
 </head><body class="${escapeHTML(pageClass)}">
 ${topbar}
@@ -1624,7 +1654,7 @@ async function loadAccountOrders(request, db, account) {
   return [...byId.values()].sort((a, b) => (b.created_ms || 0) - (a.created_ms || 0)).slice(0, 20);
 }
 __name(loadAccountOrders, "loadAccountOrders");
-// 客户一页入口：已开通直达流量页对应锚点段（概览/购买/节点/订单）；
+// 客户一页入口：已开通直达流量页对应锚点段（概览/购买流量/我的节点/我的订单）；
 // 只有待确认订单时进订单等待页（自动刷新，开通后自动跳流量页）；
 // 还没有账号时购买段进购买页，订单/节点段显示空状态说明。
 async function renderCustomerEntry(request, db, anchor) {
@@ -1646,13 +1676,13 @@ async function renderCustomerEntry(request, db, anchor) {
       + '<div><dt>国家</dt><dd>' + e(countryLabel(o.country)) + '</dd></div>'
       + '<div><dt>下单时间</dt><dd>' + e(formatBeijing(o.created_ms)) + '</dd></div>'
       + '<div><dt>订单号</dt><dd>' + e(o.id.slice(0, 10)) + '…' + e(o.id.slice(-6)) + '</dd></div>'
-      + '</dl><p style="margin-top:14px"><a class="btn" href="/order/' + e(o.id) + '">查看订单</a> <a class="btn secondary" href="/buy">重新购买</a></p></section>').join("");
+      + '</dl><p style="margin-top:14px"><a class="btn" href="/order/' + e(o.id) + '">查看订单</a> <a class="btn secondary" href="https://xiluobo.dpdns.org/buy">重新购买</a></p></section>').join("");
     return renew(simplePage("我的订单", rows + '<p><small>订单记录保存在本浏览器 90 天；换设备请使用下单后的订单链接。</small></p>'));
   }
   if (target === "orders")
-    return simplePage("我的订单", '<section style="text-align:center;padding:40px 24px"><div style="font-size:40px" aria-hidden="true">🔒</div><h2>暂无订单记录</h2><p><small>购买后订单会保存在本浏览器，开通后订单、流量与节点都在同一个页面查看。</small></p><p><a href="/buy"><button type="button">去购买流量</button></a></p></section>');
+    return simplePage("我的订单", '<section style="text-align:center;padding:40px 24px"><div style="font-size:40px" aria-hidden="true">🔒</div><h2>暂无订单记录</h2><p><small>购买后订单会保存在本浏览器，开通后订单、流量与节点都在同一个页面查看。</small></p><p><a href="https://xiluobo.dpdns.org/buy"><button type="button">去购买流量</button></a></p></section>');
   if (target === "nodes")
-    return simplePage("我的订阅节点", '<section style="text-align:center;padding:40px 24px"><div style="font-size:40px" aria-hidden="true">🔒</div><h2>暂无已开通的订阅节点</h2><p><small>购买并开通后，会直接进入流量页，订单、流量与节点都在同一个页面。订单记录保存在本浏览器 90 天；换设备请使用下单后的订单链接。</small></p><p><a href="/buy"><button type="button">去购买流量</button></a> <a href="/dashboard/orders"><button type="button" class="secondary">我的订单</button></a></p></section>');
+    return simplePage("我的订阅节点", '<section style="text-align:center;padding:40px 24px"><div style="font-size:40px" aria-hidden="true">🔒</div><h2>暂无已开通的订阅节点</h2><p><small>购买并开通后，会直接进入流量页，订单、流量与节点都在同一个页面。订单记录保存在本浏览器 90 天；换设备请使用下单后的订单链接。</small></p><p><a href="https://xiluobo.dpdns.org/buy"><button type="button">去购买流量</button></a> <a href="/dashboard/orders"><button type="button" class="secondary">我的订单</button></a></p></section>');
   return jump("/buy");
 }
 __name(renderCustomerEntry, "renderCustomerEntry");
@@ -1811,7 +1841,7 @@ async function renderOrderPage(request, cfg, db, url, orderId) {
   if (order.status === "pending")
     return simplePage("订单待确认", `<section class="order-hero"><div class="order-hero-icon" aria-hidden="true">⏳</div><h2>等待商家确认收款</h2><p>请保留此页面，页面每 10 秒自动刷新；商家确认开通后将自动进入我的流量页，订单、流量与节点都在同一个页面，无需手动刷新。</p><ol class="order-timeline" aria-label="订单进度"><li class="done">✓ 已提交订单</li><li class="now">商家确认收款</li><li>开通并显示节点</li></ol></section>` + head, "'none'", "", "", '<meta http-equiv="refresh" content="10">');
   if (order.status === "rejected")
-    return simplePage("订单未通过", `<section class="order-hero"><div class="order-hero-icon" aria-hidden="true">❌</div><h2>订单未通过审核</h2><p>如有疑问请联系商家，并提供下方订单号与交易单号方便核对。</p><p style="margin-top:16px"><a class="btn" href="/buy">重新购买</a></p></section>` + head);
+    return simplePage("订单未通过", `<section class="order-hero"><div class="order-hero-icon" aria-hidden="true">❌</div><h2>订单未通过审核</h2><p>如有疑问请联系商家，并提供下方订单号与交易单号方便核对。</p><p style="margin-top:16px"><a class="btn" href="https://xiluobo.dpdns.org/buy">重新购买</a></p></section>` + head);
   let account = null;
   try {
     account = order.uuid ? await resolveAccount(db, cfg, order.uuid) : null;
@@ -3004,7 +3034,7 @@ function renderPage(cfg, usage, origin, displayNodes, statusOverride = null, acc
   const copyField = /* @__PURE__ */ __name((id, label, value, hideLabel = false) => '<div class="copy-item"><label' + (hideLabel ? ' class="sr-only"' : '') + ' for="' + e(id) + '">' + e(label) + '</label><div class="copy-row"><input id="' + e(id) + '" readonly spellcheck="false" value="' + e(value) + '"><button type="button" data-copy="' + e(id) + '" aria-label="\u590D\u5236' + e(label) + '">\u590D\u5236</button></div></div>', "copyField");
   const backupLeft = cfg.nodeRemaining ?? 0;
   const rotateHtml = !locked && account?.source === "user" && cfg.nodeTotal ? '<div class="node-rotate' + (backupLeft > 0 ? ' node-rotate--has-backup' : ' node-rotate--no-backup') + '"><div class="rotate-head"><strong>节点不顺畅？申请轮换</strong><span class="rotate-backup' + (backupLeft > 0 ? ' rotate-backup--hot' : ' rotate-backup--empty') + '" role="status">' + (backupLeft > 0 ? '备用 ' + backupLeft + ' 条 · 可轮换' : '备用 0 条 · 已用完') + '</span></div><p class="helper">轮换同时更换 UUID，旧节点链接立即作废；跳转后请收藏新页面。</p>' + ((cfg.nodeRemaining ?? 0) > 0 ? '<form class="rotate-form" method="post" action="' + e(origin + "/" + cfg.uuid + "/rotate-node") + '"><button type="submit">申请轮换节点</button></form>' : '<p class="helper">备用节点已用完，请联系商家。</p>') + '</div>' : "";
-  const nodesHtml = locked ? '<div class="locked-card"><p class="locked-icon" aria-hidden="true">🔒</p><h3>节点订阅信息已锁定</h3><p class="helper">付款开通 / 续费后显示节点订阅信息。当前状态：' + e(status) + '，开通后刷新本页即可查看节点列表与复制链接。</p><p><a class="locked-btn" href="#buy">去购买 / 续费</a> <a class="locked-btn locked-btn--ghost" href="/buy">打开购买页</a></p></div>' : nodeFields.length ? nodeFields.map(
+  const nodesHtml = locked ? '<div class="locked-card"><p class="locked-icon" aria-hidden="true">🔒</p><h3>节点订阅信息已锁定</h3><p class="helper">付款开通 / 续费后显示节点订阅信息。当前状态：' + e(status) + '，开通后刷新本页即可查看节点列表与复制链接。</p><p><a class="locked-btn" href="#buy">去购买 / 续费</a> <a class="locked-btn locked-btn--ghost" href="https://xiluobo.dpdns.org/buy">打开购买页</a></p></div>' : nodeFields.length ? nodeFields.map(
     (f, i) => { const qr = nodeQrCard(f.name, f.uri); const copy = copyField("nuri-" + i, i === 0 ? "节点链接" : f.name, f.uri, i !== 0); if (i === 0 && rotateHtml) return '<article class="node-card node-card--wide"><div class="node-card-head"><h3>' + e(f.name) + '</h3><span class="status-pill">在线</span></div><div class="' + (qr ? "node-main" : "node-main node-main--noqr") + '">' + qr + '<div class="node-side"><div class="node-import"><h4>导入节点</h4><p class="helper">扫左侧二维码，或复制链接在客户端手动导入。</p>' + copy + f.health + '</div>' + rotateHtml + "</div></div></article>"; return '<article class="node-card"><div class="node-card-head"><h3>' + e(f.name) + '</h3><span class="status-pill">在线</span></div>' + qr + copy + f.health + "</article>"; }
   ).join("") : '<p class="helper">\u8BE5\u56FD\u5BB6\u6682\u65E0\u53EF\u7528\u8282\u70B9\uFF0C\u8BF7\u8054\u7CFB\u5546\u5BB6\u3002</p>';
   const buyCountries = nodeCountries(cfg.nodes);
@@ -3065,7 +3095,7 @@ function renderPage(cfg, usage, origin, displayNodes, statusOverride = null, acc
     + '<div><dt>节点国家</dt><dd>' + e(normalizeCountryLabel(cfg.country)) + '</dd></div></dl>'
     + '<p class="next-note">' + e(nextAction.note) + '</p><a class="next-cta" href="' + nextAction.href + '">' + e(nextAction.label) + '</a>'
     + '<a class="next-link" href="' + nextAction.altHref + '">' + e(nextAction.altLabel) + '</a></aside></div></section>';
-  const headerHtml = '<header class="topbar"><a class="brand" href="#overview">全球优选节点</a><nav aria-label="用户导航"><a href="#overview">概览</a><a href="#nodes">我的节点</a><a href="#buy">续费 / 购买</a><a href="#orders">我的订单</a></nav></header>'
+  const headerHtml = '<header class="topbar"><a class="brand" href="#overview">全球优选节点</a><nav aria-label="用户导航"><a href="#overview">概览</a><a href="#buy">购买流量</a><a href="#nodes">我的节点</a><a href="#orders">我的订单</a></nav></header>'
     + '<header class="panel-header page-header"><div class="page-brand"><span class="brand-logo" aria-hidden="true">🌐</span><div><p class="eyebrow">全球优选节点 · 服务面板</p><h1>' + e(normalizeCountryLabel(cfg.country)) + '</h1></div><span class="' + statusClass + '">' + e(status) + '</span></div><div class="header-side">' + capBadges + '</div></header>'
     + (cfg.announcement ? '<aside class="announcement" aria-label="服务公告"><strong>公告</strong><p>' + e(cfg.announcement) + '</p></aside>' : '');
   const nodesSummary = locked ? e(status) : nodeFields.length + ' 条节点' + (account?.source === "user" && cfg.nodeTotal ? ' · <span class="backup-highlight' + (backupLeft > 0 ? '' : ' backup-highlight--empty') + '">' + (backupLeft > 0 ? '备用 ' + backupLeft + ' 条可用' : '备用 0 条') + '</span>' : '');
@@ -3294,15 +3324,16 @@ function renderPage(cfg, usage, origin, displayNodes, statusOverride = null, acc
     + ".node-rotate--has-backup{border:1px solid #fde68a;border-left:3px solid #f59e0b;background:#fffdf5;box-shadow:none}"
     + ".backup-highlight--empty{background:#f1f5f9;border-color:#e2e8f0;color:#64748b}.backup-highlight--empty::before{background:#94a3b8}"
     + "@media(prefers-color-scheme:dark){.backup-highlight,.rotate-backup--hot{background:rgb(120 53 15/.35);border-color:rgb(146 64 14/.6);color:#fcd34d}.backup-highlight::before,.rotate-backup--hot::before{background:#f59e0b}.node-rotate--has-backup{background:#111a2e;border-color:#334155;border-left:3px solid #b45309}.backup-highlight--empty{background:rgb(51 65 85/.5);border-color:#334155;color:#94a3b8}.backup-highlight--empty::before{background:#64748b}}",
+    "/* v52 手机端修复：导航四等分/防横溢/单列堆叠 */\n@media(max-width:760px){\nhtml,body{overflow-x:hidden}\n.topbar{flex-direction:column;align-items:stretch;gap:10px}\n.topbar nav,.topnav{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;width:100%}\n.topbar nav a,.topnav a{display:flex;align-items:center;justify-content:center;text-align:center;white-space:nowrap;padding:9px 2px;font-size:.85rem;min-height:40px}\nmain{width:calc(100% - 20px)!important;max-width:100%}\nsection{padding:16px 14px}\n.section-heading,.panel-header,.page-header{flex-direction:column;align-items:flex-start;gap:8px}\n.section-lead{text-align:left;max-width:none}\n.stats-grid,.overview-layout,.checkout-layout,.two-col,.node-main,.node-grid,.copy-grid{grid-template-columns:minmax(0,1fr)!important}\n.plan-grid{grid-template-columns:repeat(2,minmax(0,1fr))!important}\n.trust-grid,.metric-grid,.kv-grid{grid-template-columns:repeat(2,minmax(0,1fr))!important}\n.qr-grid,.checkout-side .qr-grid{grid-template-columns:repeat(2,minmax(0,1fr))!important}\n.checkout-side{position:static}\n.country-banner{grid-template-columns:minmax(0,1fr)!important}\n.country-field{max-width:none}\n.steps{flex-wrap:wrap;justify-content:flex-start}\ntable{display:block;overflow-x:auto;max-width:100%}\ninput,select,button{max-width:100%}\n.copy-row{flex-direction:column}.copy-row button{width:100%}\n.quick-actions a{flex:1 1 100%;justify-content:center}\n.order-meta,.order-head,.orders-head-side{flex-wrap:wrap}\nimg{max-width:100%;height:auto}\n}\n@media(max-width:420px){\n.plan-grid,.trust-grid,.metric-grid,.kv-grid,.qr-grid,.checkout-side .qr-grid{grid-template-columns:minmax(0,1fr)!important}\n.topbar nav a,.topnav a{font-size:.8rem}\n.overview-orbs{gap:10px}.orb{width:min(140px,42vw)}\n}\n",
     '</style></head><body><main class="panel-shell">',
     headerHtml,
     overviewHtml,
+    buySection,
     nodesHeadingHtml,
     nodesHtml,
     '</div><p id="notice" role="status" aria-live="polite"></p>',
     "",
     '</section>',
-    buySection,
     ordersHtml,
     '</main><script nonce="' + nonce + '">',
     "document.addEventListener('click',async event=>{const button=event.target instanceof Element?event.target.closest('button[data-copy]'):null;if(!button)return;const notice=document.getElementById('notice');if(!notice)return;const input=document.getElementById(button.dataset.copy);if(!input)return;const text=input.value;try{await navigator.clipboard.writeText(text);notice.textContent=button.getAttribute('aria-label')+'\u6210\u529F';}catch{if(input){input.focus();input.select();}notice.textContent='\u590D\u5236\u672A\u81EA\u52A8\u5B8C\u6210\uFF0C\u5185\u5BB9\u5DF2\u9009\u4E2D\uFF0C\u8BF7\u6309 Ctrl+C \u590D\u5236';}});",
