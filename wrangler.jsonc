@@ -1,0 +1,1 @@
+{"name":"cf-worker-quota","main":"worker.js","compatibility_date":"2026-09-30","workers_dev":true,"keep_vars":true,"observability":{"enabled":true},"triggers":{"crons":["0 3 * * *"]},"d1_databases":[{"binding":"D1","database_name":"cf-worker-quota-db","experimental_provision":true}]}
