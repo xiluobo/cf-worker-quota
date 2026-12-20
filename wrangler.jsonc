@@ -1,1 +1,2 @@
 {"name":"cf-worker-quota","main":"worker-v36.js","compatibility_date":"2026-09-30","keep_vars":true,"workers_dev":true,"routes":[{"pattern":"xiluobo1.dpdns.org","custom_domain":true}],"triggers":{"crons":["0 3 * * *"]},"d1_databases":[{"binding":"D1","database_name":"cf-worker-quota-db","database_id":"279b1751-2afc-4e3b-9e49-ab139f45750d"}],"observability":{"logs":{"enabled":true,"head_sampling_rate":1}}}
+
