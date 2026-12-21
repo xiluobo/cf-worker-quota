@@ -31,4 +31,4 @@ jobs:
       - name: Test prober
         run: node --test tests/probe-nodes.test.mjs
       - name: Probe nodes and report health
-        run: node scripts/probe-nodes.mjs
+        run: node scripts/probe-nodes.mjs --source github
