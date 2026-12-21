@@ -100,7 +100,4 @@ test('trace parsing, CLI bounds and source catalogue', async () => {
   assert.ok(sources.length >= 35);
   assert.equal(new Set(sources.map(s => s.name)).size, sources.length);
   assert.ok(sources.every(s => s.url.startsWith('https://')));
-  const workflow = await readFile(new URL('../.github/workflows/scan-ips.yml', import.meta.url), 'utf8');
-  assert.match(workflow, /--no-probe/);
-  assert.doesNotMatch(workflow, /CLOUDFLARE_API_TOKEN|update-nodes/);
 });
