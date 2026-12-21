@@ -7,7 +7,10 @@ import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 const UUID = '11111111-1111-4111-8111-111111111111';
 const original = await readFile(new URL('../worker.js', import.meta.url), 'utf8');
 // Test-only wrapper exercises actual workerd + D1 SQL; not included in deployed source.
-const script = original.replace('export default {', 'const app = {') + `
+const defaultExport = 'worker_default as default,';
+assert.equal(original.split(defaultExport).length - 1, 1, 'the test wrapper expects one default export alias');
+const script = original.replace(defaultExport, '') + `
+const app = worker_default;
 export default { async fetch(request, env, ctx) {
   if (new URL(request.url).pathname === '/__test/charge') {
     try { await charge(env.D1, { ...readConfig(env), total: 100 }, 10); return new Response('ok'); }

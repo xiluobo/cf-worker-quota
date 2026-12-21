@@ -4,7 +4,12 @@ import { readFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 
 const source = await readFile(new URL('../worker.js', import.meta.url), 'utf8');
-const moduleSource = source.replace("await import('cloudflare:sockets')", "await Promise.resolve({ connect: () => { throw new Error('no sockets'); } })");
+const socketImport = /\(\{connect:([$\w]+)\}=await import\([^;]*\)\);/;
+assert.match(source, socketImport, 'the test adapter must find the obfuscated sockets import');
+const moduleSource = source.replace(
+  socketImport,
+  '($1=() => { throw new Error("no sockets"); });'
+);
 const mod = await import('data:text/javascript;base64,' + Buffer.from(moduleSource).toString('base64'));
 const worker = mod.default;
 const UUID = '11111111-1111-4111-8111-111111111111';
