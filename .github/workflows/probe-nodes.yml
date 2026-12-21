@@ -1,11 +1,5 @@
 name: Probe nodes (GitHub vantage)
 
-# Hourly node health probe from a GitHub-hosted runner.
-# NODE_HEALTH_SECRET is a fixed secret shared with the Worker variable of
-# the same name; it is no longer rotated on every run.
-# Before probing, sync nodes/cloudflare.txt to the D1 ip_pool node kind
-# so the health report validates against the same node set.
-
 on:
   schedule:
     - cron: '7 * * * *'
@@ -35,23 +29,18 @@ jobs:
       - name: Sync node list to D1 ip_pool
         run: |
           python3 - <<'PY'
-          import json, os, re, urllib.request
+          import json, re
           nodes = []
           for line in open('nodes/cloudflare.txt'):
               line = line.strip()
               if not line or line.startswith('#'):
                   continue
               m = re.match(r'^(.+):(\d+)(?:#([A-Za-z]{2}))?$', line)
-              if not m:
-                  raise SystemExit(f'invalid node entry: {line}')
               nodes.append({'country': (m.group(3) or 'US').upper(), 'host': m.group(1), 'port': int(m.group(2))})
-          req = urllib.request.Request(
-              os.environ['WORKER_URL'] + '/ip-pool/update',
-              data=json.dumps({'node': nodes}).encode(),
-              headers={'Authorization': 'Bearer ' + os.environ['NODE_HEALTH_SECRET'], 'Content-Type': 'application/json'},
-              method='POST')
-          with urllib.request.urlopen(req, timeout=30) as resp:
-              print('ip-pool/update', resp.status, resp.read().decode())
+          json.dump({'node': nodes}, open('node-payload.json', 'w'))
+          print(f'syncing {len(nodes)} nodes')
           PY
+          curl -fsS --max-time 30 -X POST "$WORKER_URL/ip-pool/update" -H "Authorization: Bearer $NODE_HEALTH_SECRET" -H 'Content-Type: application/json' --data @node-payload.json
+          echo
       - name: Probe nodes and report health
         run: node scripts/probe-nodes.mjs --source github
