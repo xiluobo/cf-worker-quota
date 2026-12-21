@@ -47,16 +47,16 @@ export function parseEndpoint(value, where = 'endpoint') {
 export function parseNodes(text) {
   const byEndpoint = new Map();
   for (const { line, number } of dataLines(text)) {
-    const m = /^(.+)#([A-Za-z]{2})$/.exec(line);
+    const m = /^(.+?)(?:#([A-Za-z]{2}))?$/.exec(line);
     if (!m) throw new Error(`nodes/cloudflare.txt:${number}: expected host:port#CC`);
     const endpoint = parseEndpoint(m[1], `nodes/cloudflare.txt:${number}`);
-    const country = m[2].toUpperCase();
+    const country = (m[2] || '').toUpperCase();
     const old = byEndpoint.get(endpoint);
     if (old && old !== country) throw new Error(`nodes/cloudflare.txt:${number}: ${endpoint} has conflicting countries ${old}/${country}`);
     byEndpoint.set(endpoint, country); // exact duplicates collapse here
   }
   if (!byEndpoint.size) throw new Error('nodes/cloudflare.txt contains no nodes.');
-  const nodes = [...byEndpoint].map(([endpoint, cc]) => `${endpoint}#${cc}`);
+  const nodes = [...byEndpoint].map(([endpoint, cc]) => cc ? `${endpoint}#${cc}` : endpoint);
   return { nodes, value: nodes.join(','), shards: shardNodes(nodes),
     countries: new Set(byEndpoint.values()).size };
 }
